@@ -921,6 +921,93 @@ test('unknown flags die with the allowed list instead of being ignored', async (
   );
 });
 
+// --resource is api-crud's option alone. Other features used to echo it and store it.
+test('add rejects --resource on a non-crud feature', async (t) => {
+  for (const feature of ['auth-local', 'upload']) {
+    const projectDir = await scaffold(t, {});
+    const markerBefore = await readFile(join(projectDir, '.idea2prototype.json'), 'utf8');
+    const listingBefore = (await readdir(projectDir)).sort();
+    await assert.rejects(
+      i2p(['add', feature, '--resource', '../../junk'], { cwd: projectDir }),
+      (err) => err.stderr.replace(/\r?\n$/, '') === `idea2prototype: --resource applies only to api-crud (e.g. --resource todos) — ${feature} takes no options`,
+    );
+    assert.equal(existsSync(join(projectDir, 'routes')), false, `${feature}: routes/ must not be created`);
+    assert.deepEqual((await readdir(projectDir)).sort(), listingBefore, `${feature}: nothing written`);
+    const markerAfter = await readFile(join(projectDir, '.idea2prototype.json'), 'utf8');
+    assert.equal(markerAfter, markerBefore, `${feature}: marker unchanged`);
+    assert.deepEqual(JSON.parse(markerAfter).features, [], `${feature}: features list stays empty`);
+  }
+});
+
+// Pins existing behaviour: an unknown feature dies in cmdAdd before --resource is considered.
+test('add nope --resource still dies with unknown feature', async () => {
+  await assert.rejects(
+    i2p(['add', 'nope', '--resource', 'x']),
+    (err) => /unknown feature "nope" — available:/.test(err.stderr ?? ''),
+  );
+});
+
+// Pins existing behaviour — passes on the pre-fix engine too. api-crud still records --resource.
+test('add api-crud --resource todos records the resource', async (t) => {
+  const projectDir = await scaffold(t, {});
+  const { stdout } = await i2p(['add', 'api-crud', '--resource', 'todos'], { cwd: projectDir });
+  assert.match(stdout, /added api-crud resource "todos"/);
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.equal(marker.features.length, 1);
+  assert.equal(marker.features[0].name, 'api-crud');
+  assert.equal(marker.features[0].resource, 'todos');
+  assert.equal(existsSync(join(projectDir, 'routes', 'todos.mjs')), true);
+});
+
+test('new app --template=api scaffolds the api template', async (t) => {
+  const base = await mkdtemp(join(tmpdir(), 'i2p-eqtpl-'));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await i2p(['new', 'app', '--template=api'], { cwd: base });
+  const marker = JSON.parse(await readFile(join(base, 'app', '.idea2prototype.json'), 'utf8'));
+  assert.equal(marker.template, 'api');
+});
+
+test('equals form rejects an empty value and a boolean value', async (t) => {
+  const dir = await scaffold(t, { template: 'cli' });
+  await assert.rejects(
+    i2p(['check', '--json=true'], { cwd: dir }),
+    (err) => /flag "--json" takes no value \(allowed: --json\)/.test(err.stderr ?? '')
+      && !/flag "--json=/.test(err.stderr ?? ''),
+  );
+  const base = await mkdtemp(join(tmpdir(), 'i2p-eqempty-'));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await assert.rejects(
+    i2p(['new', 'app', '--template='], { cwd: base }),
+    (err) => /flag "--template" needs a value \(allowed:/.test(err.stderr ?? '')
+      && !/flag "--template="/.test(err.stderr ?? ''),
+  );
+  assert.equal(existsSync(join(base, 'app')), false);
+});
+
+// Pins existing behaviour — passes on the pre-fix engine too. The `=` split
+// must stay limited to `--` tokens; a positional with an `=` was never a flag.
+test('positional a=b is not an unknown flag', async (t) => {
+  const dir = await scaffold(t, { template: 'cli' });
+  await assert.rejects(
+    i2p(['check', 'a=b'], { cwd: dir }),
+    (err) => /no such directory/.test(err.stderr ?? '') && !/unknown flag/.test(err.stderr ?? ''),
+  );
+});
+
+test('subcommand --help and -h print usage', async () => {
+  const { stdout: helpOut } = await i2p(['help']);
+  const helpFirst = helpOut.split(/\r?\n/)[0];
+  const version = JSON.parse(await readFile(join(HERE, '..', 'package.json'), 'utf8')).version;
+  assert.match(helpFirst, /^idea2prototype /);
+  assert.ok(helpFirst.includes(version), helpFirst);
+  for (const command of ['new', 'add', 'check', 'doctor', 'verify', 'map', 'list']) {
+    for (const flag of ['--help', '-h']) {
+      const { stdout } = await i2p([command, flag]);
+      assert.equal(stdout.split(/\r?\n/)[0], helpFirst, `${command} ${flag}`);
+    }
+  }
+});
+
 // extra positionals are not silently ignored either: `verify a b` that
 // quietly ignores b and checks a is a silent wrong answer. (check/map/verify
 // accept ONE optional directory; a second positional still dies.)

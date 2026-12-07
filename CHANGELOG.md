@@ -4,6 +4,8 @@
 
 Fixes from the 2026-12-07 review, each with a regression test that fails on the pre-fix code:
 
+- Fix: `add <feature> --resource` is now rejected unless the feature is `api-crud` (`--resource applies only to api-crud … — <feature> takes no options`). It used to be accepted for every feature, echoed as `added <feature> resource "…"`, and stored in `.idea2prototype.json` even though only api-crud uses it.
+- Fix: value flags accept `--flag=value` as well as `--flag value` (split on the first `=`; every error names `--<key>`, so `--template=` still needs a value and `--json=true` takes no value). `--help` or `-h` after `new`, `add`, `check`, `doctor`, `verify`, `map`, or `list` prints the usage and exits 0.
 - Fix: scaffolds made with `npx` or a published install ship a `.gitignore` again. npm strips every file named `.gitignore` from a tarball, so those scaffolds had none and `git add -A` staged `data/users.json` and the session-signing secret. The templates carry `.gitignore.tmpl` (`data/`, `node_modules/`, `.env`, `uploads/`) and `new` renames it; a consistency test reads the real `npm pack` file list; `i2p doctor` warns when the file is absent.
 - Fix: `check` and `verify` always exit by themselves — an unref'd 1.5 s watchdog closes the run. A project server whose `close()` worked but left a timer or socket open used to hang `verify` forever after printing its verdict.
 - Fix: `check` and `verify` take `I2P_TEST_TIMEOUT_MS` (whole milliseconds, minimum 100; default 15000) as the per-test budget, and the spawn budget scales with it (10 s floor, 30-minute ceiling). Judge mode met slower suites with a hard-coded budget and no knob; anything but a whole number stops the run with a readable message.

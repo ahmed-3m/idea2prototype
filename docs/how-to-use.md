@@ -111,6 +111,8 @@ map [dir] [--json]                           compact repo map: paths + LOC + exp
 list [--json] / version                      what's available / engine version (`--json` emits `{ok, version, templates, features}`)
 ```
 
+Value flags accept both `--flag value` and `--flag=value`, and `--help` or `-h` after `new`, `add`, `check`, `doctor`, `verify`, `map` or `list` prints the usage.
+
 `check --json` shape (verified): `{"tool","version","scaffoldVersion","project","status","steps":[{"name","status","detail"}…]}`. A trailing `note  scaffolded by v..., engine v... — generated files may differ` is informational, never a failure.
 
 ## Troubleshooting

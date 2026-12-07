@@ -297,6 +297,12 @@ async function addFeature(feature, def, opts) {
     die(`${feature} applies to ${def.appliesTo.join('/')} templates (this project: ${marker.template})`);
   }
 
+  // Only api-crud reads --resource. Accepting it on any other feature used to
+  // echo "added <feature> resource …" and store it in the marker.
+  if (feature !== 'api-crud' && opts.resource !== undefined) {
+    die(`--resource applies only to api-crud (e.g. --resource todos) — ${feature} takes no options`);
+  }
+
   if (feature === 'api-crud') {
     const resource = opts.resource ?? die('--resource <name> is required (e.g. --resource todos)');
     // lowercase-only is load-bearing: data/*.json and routes/*.mjs collide
@@ -1244,15 +1250,22 @@ function parseFlags(args, valueFlags, booleanFlags = []) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg.startsWith('--')) {
-      const key = arg.slice(2);
+      // `--flag=value` is the same flag as `--flag value`, split on the first `=`.
+      // Every error names `--<key>`, never the raw token. A positional that
+      // contains `=` and does not start with `--` is left untouched below.
+      const eq = arg.indexOf('=');
+      const hasEq = eq !== -1;
+      const key = hasEq ? arg.slice(2, eq) : arg.slice(2);
+      const flag = `--${key}`;
       if (valueFlags.includes(key)) {
-        const val = args[++i];
-        if (val === undefined || val === '' || val.startsWith('-')) die(`flag "${arg}" needs a value (allowed: ${allowed})`);
+        const val = hasEq ? arg.slice(eq + 1) : args[++i];
+        if (val === undefined || val === '' || val.startsWith('-')) die(`flag "${flag}" needs a value (allowed: ${allowed})`);
         out[key] = val;
       } else if (booleanFlags.includes(key)) {
+        if (hasEq) die(`flag "${flag}" takes no value (allowed: ${allowed})`);
         out[key] = true;
       } else {
-        die(`unknown flag "${arg}" (allowed: ${allowed})`);
+        die(`unknown flag "${flag}" (allowed: ${allowed})`);
       }
     } else {
       out._.push(arg);
@@ -1512,8 +1525,13 @@ function die(message) {
 // ---------------------------------------------------------------------------
 const command = process.argv[2];
 const rest = process.argv.slice(3);
+// An exact `--help` / `-h` after the subcommand prints usage before parseFlags,
+// so a value like `--idea=--help` is not treated as a help request.
+const HELP_COMMANDS = new Set(['new', 'add', 'check', 'doctor', 'verify', 'map', 'list']);
 try {
-  switch (command) {
+  if (HELP_COMMANDS.has(command) && rest.some((arg) => arg === '--help' || arg === '-h')) {
+    help();
+  } else switch (command) {
     case 'new': await cmdNew(rest); break;
     case 'add': await cmdAdd(rest); break;
     case 'check': await cmdCheck(rest); break;
