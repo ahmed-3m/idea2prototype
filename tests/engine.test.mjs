@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, cp, symlink, utimes, chmod } from 'node:fs/promises';
 import { realpathSync, existsSync, readdirSync } from 'node:fs';
 import { request } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -211,7 +211,7 @@ test('add auth-local keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /4 tests passed/); // 3 web + 1 auth session flow
+  assert.match(stdout, /5 tests passed/); // 3 web + 2 auth (empty secret, session flow)
 });
 
 // Shared helper for the template-behavior tests: boot a scaffold's server as
@@ -333,7 +333,78 @@ test('add auth-local passes check twice in a row (re-check loop)', async (t) => 
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(second.stdout, /4 tests passed/);
+  assert.match(second.stdout, /5 tests passed/);
+});
+
+// HMAC key '' is public. An empty or whitespace-only data/.auth-secret used
+// to be trimmed to that key, so a cookie forged with it was accepted. Each
+// case boots its own server: the secret is cached in the process that read it.
+const EMPTY_SECRET_ERROR = 'data/.auth-secret is empty — put a secret in it, or delete it so a new one is generated (an empty secret signs sessions with a publicly known key)';
+
+function cookieForgedWithEmptyKey() {
+  const body = Buffer.from(JSON.stringify({ u: 'forged', exp: Date.now() + 60 * 60 * 1000 })).toString('base64url');
+  const mac = createHmac('sha256', '').update(body).digest('base64url');
+  return `i2p_session=${body}.${mac}`;
+}
+
+async function expectForgedCookieRefused(t, contents) {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  await mkdir(join(projectDir, 'data'), { recursive: true });
+  const secretPath = join(projectDir, 'data', '.auth-secret');
+  await writeFile(secretPath, contents);
+  const { port, stop } = await bootServer(t, projectDir);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/auth/me`, {
+      headers: { cookie: cookieForgedWithEmptyKey() },
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(res.status, 500);
+    assert.equal((await res.json()).error, EMPTY_SECRET_ERROR);
+    assert.equal(await readFile(secretPath, 'utf8'), contents); // not overwritten with a generated key
+  } finally {
+    await stop();
+  }
+}
+
+test('empty auth-secret plus a forged cookie is a 500', async (t) => {
+  await expectForgedCookieRefused(t, '');
+});
+
+test('whitespace-only auth-secret plus a forged cookie is a 500', async (t) => {
+  await expectForgedCookieRefused(t, ' \t\r\n');
+});
+
+test('absent auth-secret is created as one newline-terminated line and leaves no temp file', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  const { port, stop } = await bootServer(t, projectDir);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/auth/me`, {
+      headers: { cookie: cookieForgedWithEmptyKey() },
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(res.status, 401); // a real key was created, so the forged cookie is refused
+    const text = await readFile(join(projectDir, 'data', '.auth-secret'), 'utf8');
+    assert.match(text, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n$/);
+    const leftovers = (await readdir(join(projectDir, 'data'))).filter((name) => name.endsWith('.tmp'));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    await stop();
+  }
+});
+
+// The generated empty-secret test restores data/.auth-secret in finally. A
+// second check on the same scaffold must still pass, and must still be using
+// the key the first run created.
+test('auth-local generated suite passes twice in a row and restores the secret', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  const first = await i2p(['check'], { cwd: projectDir });
+  assert.match(first.stdout, /PASS \(3\/3 passed\)/);
+  const secretPath = join(projectDir, 'data', '.auth-secret');
+  const afterFirst = await readFile(secretPath, 'utf8');
+  assert.match(afterFirst, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n$/);
+  const second = await i2p(['check'], { cwd: projectDir });
+  assert.match(second.stdout, /PASS \(3\/3 passed\)/);
+  assert.equal(await readFile(secretPath, 'utf8'), afterFirst);
 });
 
 // Pins #19's composition story: stacking several features (auth + two CRUD
@@ -346,7 +417,7 @@ test('stacking multiple features keeps the project green', async (t) => {
   await i2p(['add', 'rate-limit'], { cwd: projectDir });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /13 tests passed/); // 3 web + 1 auth + 3+3 crud + 3 rate-limit
+  assert.match(stdout, /14 tests passed/); // 3 web + 2 auth + 3+3 crud + 3 rate-limit
 });
 
 // Executes the SKILL.md "Composing features" worked example literally:
@@ -419,7 +490,7 @@ test('protected posts: non-object body still 400 with a session', async () => {
 
   const first = await i2p(['check'], { cwd: projectDir });
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(first.stdout, /6 tests passed/); // 3 web + 1 auth + 2 protected posts
+  assert.match(first.stdout, /7 tests passed/); // 3 web + 2 auth + 2 protected posts
   // The unique-username pattern must also survive a re-check (data persists).
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);

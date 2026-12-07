@@ -3,7 +3,7 @@
 // Compose into other routes: import { requireAuth } from './auth.mjs'
 //   methods: { GET: requireAuth(async (ctx) => [200, { hello: ctx.user.username }]) }
 import { createHmac, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const USERS_FILE = join(process.cwd(), 'data', 'users.json');
@@ -12,7 +12,8 @@ const COOKIE_NAME = 'i2p_session';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 let usersReady = null; // memoized cold load: concurrent first callers share ONE array
-let secretCache = null;
+let secretCache = null; // resolved HMAC key — never '' (that key is public)
+let secretReady = null; // one in-flight read/create; dropped if it rejects so a fixed file works without a restart
 
 function loadUsers() {
   if (!usersReady) {
@@ -83,16 +84,57 @@ function persistUsers() {
   return write;
 }
 
+// Same shape as loadUsers(): concurrent first callers share ONE promise.
+// A rejection is not memoized — an empty file, or a read/write error, must
+// be retryable on the next request once the file is fixed (no restart).
+// async on purpose: a caller always gets a Promise, cached key or not.
 async function getSecret() {
   if (secretCache) return secretCache;
-  try {
-    secretCache = (await readFile(SECRET_FILE, 'utf8')).trim();
-  } catch {
-    secretCache = randomUUID();
-    await mkdir(join(process.cwd(), 'data'), { recursive: true });
-    await writeFile(SECRET_FILE, secretCache, { mode: 0o600 });
+  if (!secretReady) {
+    secretReady = (async () => {
+      let text = null;
+      try {
+        text = await readFile(SECRET_FILE, 'utf8');
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      if (text !== null) {
+        const secret = text.trim();
+        // An empty or whitespace-only file (a crashed write, a `touch`) must
+        // not sign sessions: HMAC key '' is public, so a forged cookie would
+        // be accepted. Leave the file alone and fail the request.
+        if (secret === '') {
+          throw new Error('data/.auth-secret is empty — put a secret in it, or delete it so a new one is generated (an empty secret signs sessions with a publicly known key)');
+        }
+        secretCache = secret;
+        return secret;
+      }
+      // Atomic, like persistUsers(): a crash mid-write must not leave the
+      // empty file this function refuses to sign with. Cached only after rename.
+      const secret = randomUUID();
+      const tmp = `${SECRET_FILE}.${process.pid}.tmp`;
+      try {
+        await mkdir(join(process.cwd(), 'data'), { recursive: true });
+        await writeFile(tmp, `${secret}\n`, { mode: 0o600 });
+        await renameWithRetry(tmp, SECRET_FILE);
+      } catch (err) {
+        // ENOENT: the write never created the temp file. Any other unlink
+        // failure must not replace the write/rename error the request sees.
+        try {
+          await unlink(tmp);
+        } catch (unlinkErr) {
+          if (unlinkErr?.code !== 'ENOENT') console.error(`[auth] could not remove temp secret (${unlinkErr?.code ?? unlinkErr})`);
+        }
+        throw err;
+      }
+      secretCache = secret;
+      return secret;
+    })().catch((err) => {
+      secretReady = null;
+      throw err;
+    });
   }
-  return secretCache;
+  return secretReady;
 }
 
 function hashPassword(password, salt) {

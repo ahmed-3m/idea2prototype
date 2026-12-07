@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-Fixes from the 2026-12-07 review, each with a regression test that fails on the pre-fix code:
+Fixes from the 2026-12-07 review, security first, each with a regression test that fails on the pre-fix code:
 
+- Security: an empty or whitespace-only `data/.auth-secret` used to sign sessions with a publicly known key (HMAC key `''`), so a forged `i2p_session` cookie was accepted. `getSecret()` now fails that request (500, and the message names the file) without caching or overwriting it — put a secret in the file, or delete it so the next request generates one, no restart — and a missing secret is created with the same atomic tmp + rename as the user store, so a crash mid-write cannot leave the empty file.
 - Fix: `add <feature> --resource` is now rejected unless the feature is `api-crud` (`--resource applies only to api-crud … — <feature> takes no options`). It used to be accepted for every feature, echoed as `added <feature> resource "…"`, and stored in `.idea2prototype.json` even though only api-crud uses it.
 - Fix: value flags accept `--flag=value` as well as `--flag value` (split on the first `=`; every error names `--<key>`, so `--template=` still needs a value and `--json=true` takes no value). `--help` or `-h` after `new`, `add`, `check`, `doctor`, `verify`, `map`, or `list` prints the usage and exits 0.
 - Fix: scaffolds made with `npx` or a published install ship a `.gitignore` again. npm strips every file named `.gitignore` from a tarball, so those scaffolds had none and `git add -A` staged `data/users.json` and the session-signing secret. The templates carry `.gitignore.tmpl` (`data/`, `node_modules/`, `.env`, `uploads/`) and `new` renames it; a consistency test reads the real `npm pack` file list; `i2p doctor` warns when the file is absent.
