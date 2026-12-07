@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Fixes from the 2026-12-07 review, each with a regression test that fails on the pre-fix code:
+
+- Fix: scaffolds made with `npx` or a published install ship a `.gitignore` again. npm strips every file named `.gitignore` from a tarball, so those scaffolds had none and `git add -A` staged `data/users.json` and the session-signing secret. The templates carry `.gitignore.tmpl` (`data/`, `node_modules/`, `.env`, `uploads/`) and `new` renames it; a consistency test reads the real `npm pack` file list; `i2p doctor` warns when the file is absent.
+- Fix: `check` and `verify` always exit by themselves — an unref'd 1.5 s watchdog closes the run. A project server whose `close()` worked but left a timer or socket open used to hang `verify` forever after printing its verdict.
+- Fix: `check` and `verify` take `I2P_TEST_TIMEOUT_MS` (whole milliseconds, minimum 100; default 15000) as the per-test budget, and the spawn budget scales with it (10 s floor, 30-minute ceiling). Judge mode met slower suites with a hard-coded budget and no knob; anything but a whole number stops the run with a readable message.
+- Fix: a suite where every test passes but the process never exits is reported as "N tests passed, but the run never finished — a leaked handle or a suite slower than the spawn budget", naming `I2P_TEST_TIMEOUT_MS`. It used to be reported as a hung test.
+- Fix: the Node 18 fallback (retry bare `--test`) fires only on a non-zero exit plus node's own `bad option` line on stderr. A passing suite whose tests merely printed "unknown option" was re-run unserialized and judged on that second run.
+- Fix: an unreadable nested directory is skipped and counted in the syntax detail (`, 1 unreadable directory skipped`) instead of killing `check` with a raw EPERM stack; an unreadable project root fails the syntax step (`project root is unreadable (<code>) — no files parsed`) instead of passing on an empty walk.
+- Fix: `i2p doctor` warns when `scripts.check` pins an engine path that no longer exists (it passed), and the re-pin note uses the marker's version — `npx -y @ahmed-3m/idea2prototype@<x.y.z> check`, falling back to the running version for anything but `x.y.z`. Re-pinning to the running engine would silently upgrade the scaffold; `@latest` is named as the way to upgrade on purpose.
+- Fix: the worker template's store renames through `renameWithRetry` like the other three JSON stores, so Windows' transient EPERM/EACCES/EBUSY (another process holding the file) no longer fails the write.
+- Fix: a job type named `constructor` or `toString` is unregistered in both job runners (the worker template and `worker-jobs`). `HANDLERS[type]` used to resolve the inherited member and run it as the handler.
+- Fix: the upload feature's generated tests remove the files they store. Every `check` used to leave three more files behind in `uploads/`.
+- Fix: `.claude-plugin/marketplace.json` says 1.2.0 like every other version field (it said 1.0.1); a consistency test keeps the two equal.
+- Docs: `I2P_TEST_TIMEOUT_MS` in the engine header, SKILL.md and docs/how-to-use.md; the CI matrix wording (the engine suite runs on ubuntu/windows/macos — only the stress job is ubuntu/windows); the reserved-resource list gains `validation`; `i2p doctor`'s checks include `.gitignore` presence; the worker README says `npm start` replaces `data/jobs.json`; CONTRIBUTING's template checklist names `.gitignore.tmpl`.
+- Tests: `check returns promptly` measures the dead time after the verdict instead of total wall time, so a loaded machine no longer fails it while the code is fine.
+
 ## 1.2.0
 
 - Feature: `add validation` — request body validation and handler wrapper (`validate(body, schema)` check returning `[400, { error }]` or `null`, `validated(schema)` wrapper in the `rateLimit()` pattern): flat type tags (`'string'`, `'number'`, `'boolean'`, `'array'` with optional `'?'` suffix), unknown-key rejection to catch client typos, non-object body guards, zero dependencies, pure ESM, plus unit tests.

@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { rm } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { start } from '../server.mjs';
 
-test('upload roundtrip: multipart POST then fetch back', async () => {
+// These tests upload real files into the project's uploads/. Remove what this
+// file created — or every `check` leaves three more files behind.
+async function upload(t, base, form) {
+  const res = await fetch(`${base}/api/uploads`, { method: 'POST', body: form });
+  const info = await res.json();
+  if (res.status === 201) t.after(() => rm(join('uploads', basename(info.url)), { force: true }));
+  return { res, info };
+}
+
+test('upload roundtrip: multipart POST then fetch back', async (t) => {
   const app = await start(0);
   const base = `http://127.0.0.1:${app.port}`;
   try {
@@ -10,9 +21,8 @@ test('upload roundtrip: multipart POST then fetch back', async () => {
     form.append('label', 'my note');
     form.append('file', new Blob(['hello upload'], { type: 'text/plain' }), 'note.txt');
 
-    const uploaded = await fetch(`${base}/api/uploads`, { method: 'POST', body: form });
+    const { res: uploaded, info } = await upload(t, base, form);
     assert.equal(uploaded.status, 201);
-    const info = await uploaded.json();
     assert.match(info.url, /^\/api\/uploads\//);
     assert.equal(info.filename, 'note.txt');
     assert.equal(info.size, 12);
@@ -28,14 +38,14 @@ test('upload roundtrip: multipart POST then fetch back', async () => {
 
 // Stored XSS guard: an uploaded page must never render as active content on
 // the app's own origin — it comes back as an inert download instead.
-test('uploaded html/svg is served as an attachment, never as active content', async () => {
+test('uploaded html/svg is served as an attachment, never as active content', async (t) => {
   const app = await start(0);
   const base = `http://127.0.0.1:${app.port}`;
   try {
     for (const [name, type] of [['evil.html', 'text/html'], ['evil.svg', 'image/svg+xml']]) {
       const form = new FormData();
       form.append('file', new Blob(['<script>alert(1)</script>'], { type }), name);
-      const info = await (await fetch(`${base}/api/uploads`, { method: 'POST', body: form })).json();
+      const { info } = await upload(t, base, form);
       const fetched = await fetch(`${base}${info.url}`);
       assert.equal(fetched.status, 200);
       assert.equal(fetched.headers.get('content-type'), 'application/octet-stream');

@@ -111,7 +111,7 @@ A boot-skip still PASSes; it is not a failed control. Several other small builds
 | `i2p new <dir> --template web\|api\|cli\|worker\|library` | scaffold a running, tested project (zero dependencies) |
 | `i2p add <feature>` | drop in a feature module with tests: `api-crud`, `auth-local`, `upload`, `rate-limit`, `cors`, `sse`, `worker-jobs`, `validation` |
 | `i2p check [dir] [--json]` | syntax + tests + boot, the verdict above (also `npm run check` inside projects) |
-| `i2p doctor [dir] [--json]` | read-only project diagnostics (node, marker, engine drift, lock, quarantined stores, check-script pin, spec state, routes-vs-manifest) |
+| `i2p doctor [dir] [--json]` | read-only project diagnostics (node, marker, engine drift, lock, quarantined stores, check-script pin, .gitignore presence, spec state, routes-vs-manifest) |
 | `i2p verify [dir] [--json]` | the same verdict on any Node project — judge mode |
 | `i2p map [dir] [--json]` | repo map: paths + LOC + exports |
 
@@ -129,7 +129,7 @@ The syntax step runs `node --check` on server code and parses every `public/**/*
 
 ## Contributing
 
-New templates and features are exactly two template files + one registry entry — see [CONTRIBUTING.md](CONTRIBUTING.md). The engine suite (`node --test tests/engine.test.mjs tests/consistency.test.mjs`) runs on ubuntu/windows across Node 18/22/24 in CI and must stay green. `AGENTS.md` documents the architecture for humans and coding agents alike.
+New templates and features are exactly two template files + one registry entry — see [CONTRIBUTING.md](CONTRIBUTING.md). The engine suite (`node --test tests/engine.test.mjs tests/consistency.test.mjs`) runs on ubuntu/windows/macos across Node 18/22/24 in CI and must stay green. `AGENTS.md` documents the architecture for humans and coding agents alike.
 
 If the idea is still fuzzy, [brainstorm2idea](https://github.com/ahmed-3m/brainstorm2idea) is an optional stage before this one — a Socratic dialogue that turns raw thought into a brief you can scaffold from.
 

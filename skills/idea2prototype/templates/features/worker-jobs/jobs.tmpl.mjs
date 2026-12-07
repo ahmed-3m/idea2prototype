@@ -128,7 +128,9 @@ async function processNext() {
   const job = (await load()).find((j) => j.status === 'queued');
   if (!job) return false;
   job.attempts += 1;
-  const handler = HANDLERS[job.type];
+  // own property only: a job type named after an inherited member
+  // ("constructor", "toString", …) must read as unregistered, not as a handler
+  const handler = Object.hasOwn(HANDLERS, job.type) ? HANDLERS[job.type] : undefined;
   try {
     if (!handler) throw new Error(`no handler registered for "${job.type}"`);
     job.result = await handler({ payload: job.payload });

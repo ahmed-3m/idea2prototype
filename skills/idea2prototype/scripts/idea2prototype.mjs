@@ -13,7 +13,9 @@
 //   idea2prototype list [--json]
 //
 // `check` prints a compact verdict (~10 lines) so an agent never reads raw logs.
-import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+// I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100; default 15000) is the
+// per-test budget for `check` and `verify`. The spawn budget scales with it.
+import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -112,6 +114,12 @@ async function cmdNew(rest) {
   }
 
   await cp(templateDir, target, { recursive: true });
+  // npm strips every file named `.gitignore` from the tarball, so the templates
+  // keep their ignore rules as `.gitignore.tmpl` and the scaffold gets the real
+  // dotfile here. Without this, npx/npm-installed scaffolds had none and
+  // `git add -A` staged data/users.json and the session-signing secret.
+  const ignoreTemplate = join(target, '.gitignore.tmpl');
+  if (existsSync(ignoreTemplate)) await rename(ignoreTemplate, join(target, '.gitignore'));
   await replacePlaceholders(target, {
     '{{name}}': name,
     '{{slug}}': slug,
@@ -370,7 +378,8 @@ async function runDoctor(projectDir, marker, asJson) {
   checks.push(checkEngine(marker));
   checks.push(await checkLock(projectDir));
   checks.push(await checkStores(projectDir));
-  checks.push(await checkCheckScript(projectDir));
+  checks.push(await checkCheckScript(projectDir, marker));
+  checks.push(checkGitignore(projectDir));
   checks.push(await checkSpec(projectDir));
   checks.push(await checkRoutesVsManifest(projectDir, marker));
 
@@ -538,7 +547,7 @@ async function checkStores(projectDir) {
   };
 }
 
-async function checkCheckScript(projectDir) {
+async function checkCheckScript(projectDir, marker) {
   const pkgPath = join(projectDir, 'package.json');
   let pkg;
   try {
@@ -553,8 +562,28 @@ async function checkCheckScript(projectDir) {
   // The two documented pin forms, exactly: a node run of THIS engine's script
   // file, or a versioned npx of THIS package — anything else is not a pin.
   const cmd = checkCmd.trim();
-  const isEnginePath = /^node\s+(".+?idea2prototype\.mjs"|\S*idea2prototype\.mjs)\s+check$/i.test(cmd);
+  const enginePin = /^node\s+("(.+?idea2prototype\.mjs)"|(\S*idea2prototype\.mjs))\s+check$/i.exec(cmd);
+  const isEnginePath = enginePin !== null;
   const isNpxRegistry = new RegExp(`^npx\\s+-y\\s+${PKG_NAME.replace(/[\/@]/g, (c) => '\\' + c)}@\\d+\\.\\d+\\.\\d+\\s+check$`).test(cmd);
+  // A path pin means "the engine that built this scaffold" — re-pinning to the
+  // running engine would silently upgrade it. The clone moved, the scaffold
+  // reached another machine, or a versioned plugin cache was pruned, and
+  // `npm run check` then dies with a raw module-not-found stack. Use the
+  // marker's x.y.z version; anything else falls back to the running VERSION.
+  const pinnedPath = enginePin?.[2] ?? enginePin?.[3];
+  if (pinnedPath && !existsSync(pinnedPath)) {
+    const markerVersion = marker?.version;
+    const pin = typeof markerVersion === 'string' && /^\d+\.\d+\.\d+$/.test(markerVersion) ? markerVersion : VERSION;
+    return {
+      name: 'check-script',
+      status: 'warn',
+      detail: `scripts.check pins an engine file that no longer exists: "${pinnedPath}"`,
+      notes: [
+        `re-pin to the registry — works on any machine: npm pkg set scripts.check="npx -y ${PKG_NAME}@${pin} check"`,
+        `(or @latest, to upgrade the scaffold's check)`,
+      ],
+    };
+  }
   if (isEnginePath || isNpxRegistry) {
     return {
       name: 'check-script',
@@ -567,6 +596,21 @@ async function checkCheckScript(projectDir) {
     status: 'warn',
     detail: `scripts.check is mangled: "${checkCmd}"`,
   };
+}
+
+// npm pack strips a file named `.gitignore`, so a published scaffold can arrive
+// without one. Present-but-edited (even without `data/`) is the user's file:
+// pass, never warn.
+function checkGitignore(projectDir) {
+  if (!existsSync(join(projectDir, '.gitignore'))) {
+    return {
+      name: 'gitignore',
+      status: 'warn',
+      detail: '.gitignore is missing',
+      notes: ['npm pack strips a file named .gitignore, so a published scaffold can arrive without one — add data/, node_modules/, .env, and uploads/'],
+    };
+  }
+  return { name: 'gitignore', status: 'pass', detail: '.gitignore present' };
 }
 
 async function checkSpec(projectDir) {
@@ -679,22 +723,41 @@ async function runChecks(projectDir, asJson, mode = 'check') {
     }
   }
   process.exitCode = failed.length ? 1 : 0;
-  // A foreign server.mjs can leave handles the engine holds no reference to
-  // (listening at import time — the spec-4/7 benchmark controls hung verify
-  // forever after printing). Only the flagged paths exit explicitly, AFTER
-  // stdout flushed — an unconditional exit is not an option: it races the
-  // libuv handle wind-down right after app.close() and aborts with a
-  // UV_HANDLE_CLOSING assertion on Windows (empirically: every scaffold
-  // check failed that way).
-  if (steps.some((s) => s.unreachableHandles)) {
+  // Boot imports the project IN THIS PROCESS and its handles are not ours to
+  // close: a server that listens at import time, or one whose close() leaves a
+  // timer or socket behind, keeps the loop alive after the verdict and the run
+  // never returns (the spec-4/7 benchmark controls hung verify forever after
+  // printing). Give libuv a moment to wind down on its own — an exit right after
+  // app.close() races the handle close and aborts with a UV_HANDLE_CLOSING
+  // assertion on Windows (empirically: every scaffold check failed that way) —
+  // then exit if anything still holds the loop. unref(): when nothing else is
+  // alive the process leaves on its own and the watchdog never fires, so a
+  // clean check pays nothing.
+  const watchdog = setTimeout(() => {
     if (process.stdout.writableLength) process.stdout.once('drain', () => process.exit(process.exitCode));
     else process.exit(process.exitCode);
-  }
+  }, 1_500);
+  watchdog.unref();
 }
 
 async function stepSyntax(projectDir) {
-  const serverFiles = await collectServerFiles(projectDir);
-  const frontendFiles = await collectFrontendFiles(projectDir);
+  // A directory that cannot be read (permissions) is skipped and counted —
+  // it must not abort the verdict with a raw EPERM. The project root is the
+  // exception: walking nothing and reporting PASS would certify a project we
+  // could not see. That failure is not part of the skipped-directory count.
+  let unreadable = 0;
+  const skipped = () => { unreadable += 1; };
+  let rootError = null;
+  const serverFiles = await collectServerFiles(projectDir, skipped, (err) => { rootError = err; });
+  if (rootError) {
+    return {
+      name: 'syntax',
+      status: 'fail',
+      detail: `project root is unreadable (${rootError.code ?? rootError}) — no files parsed`,
+      files: 0,
+    };
+  }
+  const frontendFiles = await collectFrontendFiles(projectDir, skipped);
   const failures = [];
   for (const file of serverFiles) {
     const res = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' });
@@ -718,6 +781,7 @@ async function stepSyntax(projectDir) {
   } else {
     detail = `${serverFiles.length} files parse clean`;
   }
+  if (unreadable) detail += `, ${unreadable} unreadable director${unreadable === 1 ? 'y' : 'ies'} skipped`;
   return failures.length
     ? { name: 'syntax', status: 'fail', detail, notes: failures.slice(0, 3), files: total }
     : { name: 'syntax', status: 'pass', detail, files: total };
@@ -778,6 +842,28 @@ async function discoverTestFiles(projectDir) {
 
 const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 
+// Per-test budget handed to the runner's --test-timeout. Unset keeps today's
+// 15000. Judge mode (`verify`) meets slower suites with this knob.
+function testTimeoutMs() {
+  const raw = process.env.I2P_TEST_TIMEOUT_MS;
+  if (raw === undefined) return 15_000;
+  if (!/^\d+$/.test(raw) || Number(raw) < 100) {
+    die('I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100');
+  }
+  return Number(raw);
+}
+
+// Spawn budget around the whole suite. t = per-test budget, n = test files.
+//   cap      = min(1_800_000, max(300_000, 20 * t))   30 min ceiling; 20*t lets a
+//                                                     raised budget finish a slow suite
+//   budgetMs = min(cap, max(10_000, max(6 * t, 2 * t * n)))
+// The 10s floor stays above node's own start-up. At the default t of 15s this
+// is exactly today's min(300s, max(90s, 30s * n)).
+function spawnBudgetMs(perTestMs, fileCount) {
+  const cap = Math.min(1_800_000, Math.max(300_000, 20 * perTestMs));
+  return Math.min(cap, Math.max(10_000, Math.max(6 * perTestMs, 2 * perTestMs * fileCount)));
+}
+
 async function stepTests(projectDir, syntaxPassed) {
   if (!syntaxPassed) return { name: 'tests', status: 'skip', detail: 'skipped (syntax failed)', cause: 'syntax' };
   const testFiles = (await discoverTestFiles(projectDir)).map((f) => relative(projectDir, f));
@@ -799,12 +885,12 @@ async function stepTests(projectDir, syntaxPassed) {
   // option"). Pass dash-led paths absolute — a ./ prefix is not enough: the
   // runner normalizes it away before re-spawning the file.
   const fileArgs = testFiles.map((f) => (f.startsWith('-') ? join(projectDir, f) : f.split(sep).join('/')));
+  const perTestMs = testTimeoutMs();
   // Serial execution trades wall-clock for determinism — scale the spawn
-  // budget with the file count so slow-but-passing suites aren't killed
-  // (90s floor, 30s per file, 5-minute ceiling).
+  // budget with the file count so slow-but-passing suites aren't killed.
   const spawnOpts = {
     encoding: 'utf8',
-    timeout: Math.min(300_000, Math.max(90_000, 30_000 * testFiles.length)),
+    timeout: spawnBudgetMs(perTestMs, testFiles.length),
     cwd: projectDir,
     // Chatty-but-passing suites are normal (request logs, debug prints): at
     // the old 16 MiB a 20 MiB log was killed mid-run and judged "? failed of ?".
@@ -822,13 +908,17 @@ async function stepTests(projectDir, syntaxPassed) {
   // pre-change behavior (races possible, generated tests still self-relative).
   let res = spawnSync(
     process.execPath,
-    ['--test', '--test-reporter=tap', '--test-timeout=15000', '--test-concurrency=1', ...fileArgs],
+    ['--test', '--test-reporter=tap', `--test-timeout=${perTestMs}`, '--test-concurrency=1', ...fileArgs],
     spawnOpts,
   );
   let out = capture(res);
-  // Node < 20 rejects the newer runner flags as bad options — retry bare
-  // (--test): the default non-TTY reporter there is already TAP.
-  if (/bad option|unknown option|unknown switch/i.test(out)) {
+  // Node < 18.19/20.11 rejects the newer runner flags and prints
+  // `<path to node>: bad option: --test-timeout=…` (argv[0] — NOT `node:`) with a
+  // non-zero exit. Only THAT is the fallback signal — retry bare (--test); the
+  // default non-TTY reporter there is already TAP. Matching the words anywhere in
+  // the output re-ran passing suites whose tests merely printed "unknown option",
+  // unserialized, and judged them on that second run.
+  if (res.status !== 0 && /: bad option: --test-(?:timeout|concurrency)\b/.test(res.stderr ?? '')) {
     res = spawnSync(process.execPath, ['--test', ...fileArgs], spawnOpts);
     out = capture(res);
   }
@@ -844,6 +934,25 @@ async function stepTests(projectDir, syntaxPassed) {
       status: 'fail',
       detail: `test output exceeded ${TEST_OUTPUT_CAP / 1024 / 1024} MiB — the run was cut off, no verdict`,
       notes: ['quiet the logging in the tests (console.log in a hot loop?) and re-run'],
+    };
+  }
+  // Every reported test passed and the run still hit the spawn budget. Two
+  // causes look the same from here, so name both: a leaked handle (timer,
+  // socket, or server) keeps the process open after the last passing test, or
+  // the suite was slower than the spawn budget. top-level `ok N - <file>` lines
+  // are per-FILE results; count tests only.
+  const filePaths = fileArgs.map((f) => f.replaceAll('\\', '/'));
+  const countTap = (re) => [...out.matchAll(re)].filter((m) => !filePaths.some((f) => m[1].trim().replaceAll('\\', '/').endsWith(f))).length;
+  const passed = countTap(/^ok \d+ - (.+)$/gm);
+  if (res.error?.code === 'ETIMEDOUT' && passed > 0 && countTap(/^not ok \d+ - (.+)$/gm) === 0) {
+    return {
+      name: 'tests',
+      status: 'fail',
+      detail: `${passed} test${passed === 1 ? '' : 's'} passed, but the run never finished — a leaked handle or a suite slower than the spawn budget`,
+      notes: [
+        'a leaked handle (timer, socket, or server) keeps the process open after the last passing test, or the suite ran out of spawn budget',
+        'the per-test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
+      ],
     };
   }
   const fileTimeoutMs = /test timed out after (\d+)ms/.exec(out)?.[1];
@@ -924,25 +1033,21 @@ async function bootServer(projectDir, marker) {
 
   const started = Date.now();
   let app; // closed below once started — a leaked listener hangs the process forever
-  // The import ran but no closable app handle came back: the module may hold
-  // its own listeners (foreign entry points often listen at import time).
-  // Mark the step so runChecks exits explicitly after printing the verdict —
-  // those handles are unreachable from here and would hang the process.
-  const leakedImport = { unreachableHandles: true };
   let result;
   try {
     const mod = await withTimeout(import(pathToFileURL(serverPath).href), 15_000, 'server import');
     if (typeof mod.start !== 'function') {
-      return { name: 'boot', status: 'skip', detail: 'server.mjs does not export start()', ...leakedImport };
+      return { name: 'boot', status: 'skip', detail: 'server.mjs does not export start()' };
     }
     app = await withTimeout(mod.start(0), 10_000, 'server start');
     result = await probeServer(app, marker, started);
   } catch (err) {
     result = { name: 'boot', status: 'fail', detail: String(err?.message ?? err) };
   }
-  // Not a finally: a close() that throws or never settles must not replace
-  // the verdict (foreign handles are untrusted) — it only flags the exit.
-  if (!(await closeApp(app))) Object.assign(result, leakedImport);
+  // Not a finally: a close() that throws or never settles must not replace the
+  // verdict (foreign handles are untrusted) — whatever it leaves open is the
+  // watchdog's business in runChecks.
+  await closeApp(app);
   return result;
 }
 
@@ -1331,18 +1436,33 @@ function placeholderPattern(mapping) {
 // Dot-dirs (.next, .cache, .turbo, ...) are tool output, not project source —
 // test discovery already skips them; judging them failed real projects on
 // hundreds of generated files and spawned one `node --check` per file.
-async function collectJsFiles(root, { skip, keep }) {
+async function collectJsFiles(root, { skip, keep, onSkip, onRootError }) {
   const out = [];
-  async function walk(dir) {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
+  async function walk(dir, isWalkRoot) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      // The project root is the syntax step's problem (it fails the step).
+      // Every other unreadable directory — permissions, or it vanished — is
+      // skipped and counted. One bad directory must not abort the verdict
+      // with a raw EPERM.
+      if (isWalkRoot && onRootError) {
+        onRootError(err);
+        return;
+      }
+      onSkip?.();
+      return;
+    }
+    for (const entry of entries) {
       if (skip.has(entry.name)) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!entry.name.startsWith('.')) await walk(full);
+        if (!entry.name.startsWith('.')) await walk(full, false);
       } else if (keep(entry.name)) out.push(full);
     }
   }
-  await walk(root);
+  await walk(root, true);
   return out;
 }
 
@@ -1350,16 +1470,24 @@ async function collectJsFiles(root, { skip, keep }) {
 // excluded here on purpose: browser ESM in .js must not have to parse as
 // CommonJS — those files get the dual-parse treatment in stepSyntax (#17).
 const SERVER_SKIP = new Set(['node_modules', '.git', 'public', 'data', 'dist', 'coverage', 'uploads']);
-const collectServerFiles = (root) =>
-  collectJsFiles(root, { skip: SERVER_SKIP, keep: (name) => /\.(mjs|js)$/.test(name) });
+const collectServerFiles = (root, onSkip, onRootError) =>
+  collectJsFiles(root, { skip: SERVER_SKIP, keep: (name) => /\.(mjs|js)$/.test(name), onSkip, onRootError });
 
 // public/ is browser territory: .js only, dual-parsed (ESM, then classic).
 const FRONTEND_SKIP = new Set(['node_modules', '.git']);
-const collectFrontendFiles = async (projectDir) => {
+const collectFrontendFiles = async (projectDir, onSkip) => {
   const publicDir = join(projectDir, 'public');
-  return existsSync(publicDir)
-    ? collectJsFiles(publicDir, { skip: FRONTEND_SKIP, keep: (name) => name.endsWith('.js') })
-    : [];
+  try {
+    const info = await stat(publicDir);
+    if (!info.isDirectory()) return [];
+  } catch (err) {
+    // A missing public/ is "no frontend files", not an unreadable directory.
+    // Any other stat failure means it is there and we cannot read it.
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return [];
+    onSkip?.();
+    return [];
+  }
+  return collectJsFiles(publicDir, { skip: FRONTEND_SKIP, keep: (name) => name.endsWith('.js'), onSkip });
 };
 
 function readdirSyncSafe(dir) {

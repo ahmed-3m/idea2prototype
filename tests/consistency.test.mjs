@@ -4,6 +4,7 @@
 // that manual checklist into a failing test so drift can't ship.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { access, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -91,4 +92,69 @@ test('one artifact, one name: package identity is scoped everywhere', async () =
 
   const publishYml = await readFile(join(ROOT, '.github/workflows/publish.yml'), 'utf8');
   assert.doesNotMatch(publishYml, /npm pkg set/, 'publish.yml must not rename the package at publish time');
+});
+
+test('every template ships .gitignore.tmpl and npm pack keeps every template file', async () => {
+  const templatesDir = join(ROOT, 'skills/idea2prototype/templates');
+  const templates = (await readdir(templatesDir, { withFileTypes: true }))
+    .filter((d) => d.isDirectory() && d.name !== 'features')
+    .map((d) => d.name);
+  assert.ok(templates.length >= 5, `expected >=5 templates, found: ${templates.join(', ')}`);
+  for (const name of templates) {
+    await assert.doesNotReject(
+      () => access(join(templatesDir, name, '.gitignore.tmpl')),
+      `templates/${name} is missing .gitignore.tmpl`,
+    );
+  }
+
+  const pack = spawnSync('npm pack --dry-run --json --ignore-scripts', {
+    cwd: ROOT,
+    encoding: 'utf8',
+    shell: true,
+    timeout: 120_000,
+  });
+  assert.equal(pack.status, 0, `npm pack failed: ${pack.stderr}`);
+  const packed = JSON.parse(pack.stdout)[0].files.map((f) => f.path.replaceAll('\\', '/'));
+  const packedSet = new Set(packed);
+  for (const name of templates) {
+    assert.ok(
+      packedSet.has(`skills/idea2prototype/templates/${name}/.gitignore.tmpl`),
+      `tarball missing templates/${name}/.gitignore.tmpl`,
+    );
+  }
+  const stripped = packed.filter((p) => p.endsWith('/.gitignore') || p.split('/').pop() === '.gitignore');
+  assert.deepEqual(stripped, [], `npm pack must not ship a file named .gitignore: ${stripped.join(', ')}`);
+
+  const missing = [];
+  const walk = async (rel) => {
+    for (const entry of await readdir(join(ROOT, rel), { withFileTypes: true })) {
+      const child = `${rel}/${entry.name}`;
+      if (entry.isDirectory()) await walk(child);
+      else if (!packedSet.has(child)) missing.push(child);
+    }
+  };
+  await walk('skills/idea2prototype/templates');
+  assert.deepEqual(missing, [], `npm would NOT publish: ${missing.join(', ')}`);
+});
+
+test('every JSON store renames through renameWithRetry', async () => {
+  const stores = [
+    'skills/idea2prototype/templates/worker/worker.mjs',
+    'skills/idea2prototype/templates/features/api-crud/route.tmpl.mjs',
+    'skills/idea2prototype/templates/features/auth-local/route.tmpl.mjs',
+    'skills/idea2prototype/templates/features/worker-jobs/jobs.tmpl.mjs',
+  ];
+  for (const rel of stores) {
+    const src = (await readFile(join(ROOT, rel), 'utf8')).replaceAll('\r\n', '\n');
+    assert.match(src, /async function renameWithRetry\(/, `${rel}: renameWithRetry missing`);
+    const persist = /function persist\w*\(\) \{[\s\S]*?\n\}/.exec(src)?.[0] ?? '';
+    assert.match(persist, /renameWithRetry\(/, `${rel}: persist() renames without the retry`);
+  }
+});
+
+test('the Claude marketplace entry version matches package.json', async () => {
+  const packageJson = await readJson(join(ROOT, 'package.json'));
+  const marketplace = await readJson(join(ROOT, '.claude-plugin/marketplace.json'));
+  const entry = marketplace.plugins.find((p) => p.name === 'idea2prototype');
+  assert.equal(entry.version, packageJson.version);
 });
