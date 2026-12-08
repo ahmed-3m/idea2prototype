@@ -1,8 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { start } from '../server.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json' };
@@ -11,39 +8,6 @@ function firstCookie(res) {
   const raw = res.headers.get('set-cookie') ?? '';
   return raw.split(';')[0];
 }
-
-// First in this file: the secret is read once per process, so this must run
-// before any login caches a real one. Restores whatever was on disk (or
-// deletes the file when there was none) so a second `check` still passes.
-test('auth-local never signs with an empty secret', async () => {
-  const secretPath = join(process.cwd(), 'data', '.auth-secret');
-  let previous = null;
-  try {
-    previous = await readFile(secretPath);
-  } catch (err) {
-    if (err?.code !== 'ENOENT') throw err;
-  }
-  await mkdir(join(process.cwd(), 'data'), { recursive: true });
-  await writeFile(secretPath, '');
-  let app;
-  try {
-    app = await start(0);
-    const body = Buffer.from(JSON.stringify({ u: 'forged', exp: Date.now() + 60 * 60 * 1000 })).toString('base64url');
-    const mac = createHmac('sha256', '').update(body).digest('base64url');
-    const res = await fetch(`http://127.0.0.1:${app.port}/api/auth/me`, {
-      headers: { cookie: `i2p_session=${body}.${mac}` },
-    });
-    assert.equal(res.status, 500);
-    assert.match((await res.json()).error, /data\/\.auth-secret is empty/);
-  } finally {
-    try {
-      if (app) await app.close();
-    } finally {
-      if (previous === null) await rm(secretPath, { force: true });
-      else await writeFile(secretPath, previous);
-    }
-  }
-});
 
 test('auth-local full session flow', async () => {
   const app = await start(0);

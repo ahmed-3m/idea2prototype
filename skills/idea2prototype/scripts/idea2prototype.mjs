@@ -14,8 +14,9 @@
 //
 // `check` prints a compact verdict (~10 lines) so an agent never reads raw logs.
 // I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100; default 15000) is the
-// test budget for `check` and `verify`: of one test on Node 24 and newer, of
-// one test FILE on Node 22 and older. The spawn budget scales with it.
+// test budget for `check` and `verify`: of one test on Node 24+, of one test
+// FILE on Node 20.11–22; on Node < 20.11 the runner lacks --test-timeout so
+// it sets only the whole-run spawn budget (which scales with it on all Nodes).
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -348,15 +349,21 @@ async function cmdCheck(rest) {
   checkPositionalCount(opts, 1, 'check takes one optional directory (check [dir])');
   const target = resolveTargetDir(opts._[0]);
   await loadMarker(target); // target must be a idea2prototype project
-  return withProjectLock(target, CHECK_LOCK_WAIT_MS, () => runChecks(target, 'json' in opts, 'check'));
+  return withProjectLock(target, lockWaitMs(), () => runChecks(target, 'json' in opts, 'check'));
 }
 
-// A queued check waits out a full run of the one ahead of it: the 5-minute
-// test ceiling plus syntax and boot.
-const CHECK_LOCK_WAIT_MS = 15 * 60_000;
-// No legitimate run holds a project lock this long (a check tops out near 6
-// minutes), so an older lock is stale even if its pid was recycled.
-const LOCK_MAX_AGE_MS = 30 * 60_000;
+// A queued check/verify waits out a full run of the one ahead of it (at least
+// 15 minutes, or the raised spawn-budget ceiling plus 5 minutes for syntax and
+// boot). Past lockMaxAgeMs() (at least 30 minutes, or ceiling + 10 minutes) a
+// lock is stale even if its pid was recycled. Both scale with
+// I2P_TEST_TIMEOUT_MS so a raised budget never lets another run (or doctor)
+// mistake a live run's lock for a stale one.
+function lockWaitMs() {
+  return Math.max(15 * 60_000, spawnBudgetCap(intendedTimeoutMs()) + 5 * 60_000);
+}
+function lockMaxAgeMs() {
+  return Math.max(30 * 60_000, spawnBudgetCap(intendedTimeoutMs()) + 10 * 60_000);
+}
 
 // verify: run the same verdict on ANY Node project — used to judge projects
 // this tool never scaffolded (benchmark control arm, external code).
@@ -364,7 +371,7 @@ async function cmdVerify(rest) {
   const opts = parseFlags(rest, [], ['json']);
   checkPositionalCount(opts, 1, 'verify takes one optional directory (verify [dir])');
   const target = resolveTargetDir(opts._[0]);
-  return withProjectLock(target, CHECK_LOCK_WAIT_MS, () => runChecks(target, 'json' in opts, 'verify'));
+  return withProjectLock(target, lockWaitMs(), () => runChecks(target, 'json' in opts, 'verify'));
 }
 
 // ---------------------------------------------------------------------------
@@ -513,10 +520,11 @@ async function checkLock(projectDir) {
     // lock must never be judged stale on a read failure)
     return { name: 'lock', status: 'warn', detail: `lock file exists but is unreadable (${ageStr} old)` };
   }
-  const stale = age > LOCK_MAX_AGE_MS || (holder > 0 ? !pidAlive(holder) : age > 10_000);
+  const maxAgeMs = lockMaxAgeMs();
+  const stale = age > maxAgeMs || (holder > 0 ? !pidAlive(holder) : age > 10_000);
   if (stale) {
-    const reason = age > LOCK_MAX_AGE_MS
-      ? `exceeds ${Math.round(LOCK_MAX_AGE_MS / 60_000)}m limit`
+    const reason = age > maxAgeMs
+      ? `exceeds ${Math.round(maxAgeMs / 60_000)}m limit`
       : (holder > 0 && !pidAlive(holder) ? `pid ${holder} dead` : 'empty and old');
     return {
       name: 'lock',
@@ -579,7 +587,9 @@ async function checkCheckScript(projectDir, marker) {
   // `npm run check` then dies with a raw module-not-found stack. Use the
   // marker's x.y.z version; anything else falls back to the running VERSION.
   const pinnedPath = enginePin?.[2] ?? enginePin?.[3];
-  if (pinnedPath && !existsSync(pinnedPath)) {
+  // npm runs scripts.check with cwd = projectDir, so a relative pin resolves
+  // against the project, not against the caller's cwd (`doctor <dir>`).
+  if (pinnedPath && !existsSync(resolve(projectDir, pinnedPath))) {
     const markerVersion = marker?.version;
     const pin = typeof markerVersion === 'string' && /^\d+\.\d+\.\d+$/.test(markerVersion) ? markerVersion : VERSION;
     return {
@@ -743,7 +753,9 @@ async function runChecks(projectDir, asJson, mode = 'check') {
 
   // An empty directory is not a project: judge mode must not hand out a
   // green verdict for a dir with nothing to check (no sources, no tests).
-  if (!marker && tests.status === 'skip' && steps[0].files === 0) {
+  // Require syntax to have passed: an unreadable root also reports 0 files,
+  // and must not be misdiagnosed as an empty directory.
+  if (!marker && tests.status === 'skip' && steps[0].status === 'pass' && steps[0].files === 0) {
     steps.push({ name: 'project', status: 'fail', detail: 'no Node project found (no sources parsed, no test files)' });
   }
 
@@ -1024,8 +1036,10 @@ async function discoverTestFiles(projectDir) {
 const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 
 // The test budget handed to the runner's --test-timeout: of one test on Node
-// 24 and newer, of one test FILE on Node 22 and older. Unset keeps 15000.
-// Judge mode (`verify`) meets slower suites with this knob.
+// 24+, of one test FILE on Node 20.11–22; on Node < 20.11 the runner lacks
+// --test-timeout and falls back to bare --test, so the knob scales only the
+// whole-run spawn budget. Unset keeps 15000. Judge mode (`verify`) meets
+// slower suites with this knob.
 function testTimeoutMs() {
   const raw = process.env.I2P_TEST_TIMEOUT_MS;
   if (raw === undefined) return 15_000;
@@ -1035,14 +1049,26 @@ function testTimeoutMs() {
   return Number(raw);
 }
 
+// Lenient twin of testTimeoutMs() for lock lifetimes and doctor: never dies on
+// an invalid env value (stepTests owns that rejection).
+function intendedTimeoutMs() {
+  const raw = process.env.I2P_TEST_TIMEOUT_MS;
+  if (raw === undefined || !/^\d+$/.test(raw) || Number(raw) < 100) return 15_000;
+  return Number(raw);
+}
+
 // Spawn budget around the whole suite. t = test budget, n = test files.
 //   cap      = min(1_800_000, max(300_000, 20 * t))   30 min ceiling; 20*t lets a
 //                                                     raised budget finish a slow suite
 //   budgetMs = min(cap, max(10_000, max(6 * t, 2 * t * n)))
 // The 10s floor stays above node's own start-up. At the default t of 15s this
 // is exactly today's min(300s, max(90s, 30s * n)).
+function spawnBudgetCap(perTestMs) {
+  return Math.min(1_800_000, Math.max(300_000, 20 * perTestMs));
+}
+
 function spawnBudgetMs(perTestMs, fileCount) {
-  const cap = Math.min(1_800_000, Math.max(300_000, 20 * perTestMs));
+  const cap = spawnBudgetCap(perTestMs);
   return Math.min(cap, Math.max(10_000, Math.max(6 * perTestMs, 2 * perTestMs * fileCount)));
 }
 
@@ -1101,6 +1127,9 @@ async function stepTests(projectDir, syntaxPassed) {
   // the output re-ran passing suites whose tests merely printed "unknown option",
   // unserialized, and judged them on that second run.
   if (res.status !== 0 && /: bad option: --test-(?:timeout|concurrency)\b/.test(res.stderr ?? '')) {
+    if (process.env.I2P_TEST_TIMEOUT_MS !== undefined) {
+      FAIL(`idea2prototype: this Node's test runner has no --test-timeout — I2P_TEST_TIMEOUT_MS sets only the whole-run budget (${Math.round(spawnOpts.timeout / 1000)}s)`);
+    }
     res = spawnSync(process.execPath, ['--test', ...fileArgs], spawnOpts);
     out = capture(res);
   }
@@ -1132,7 +1161,7 @@ async function stepTests(projectDir, syntaxPassed) {
   const passed = countTap(/^ok \d+ - (.+)$/gm);
   const failed = countTap(/^not ok \d+ - (.+)$/gm);
   // The runner reports its own --test-timeout on the TEST (Node 24 and newer)
-  // or on the whole FILE (Node 22 and older: `not ok N - <file>`, even when
+  // or on the whole FILE (Node 20.11–22: `not ok N - <file>`, even when
   // every test in it had passed — there the budget bounds all of a file's
   // tests together). Either way that is a bound that fired, not a verdict on
   // what is wrong: what the tests reported decides.
@@ -1546,6 +1575,7 @@ async function loadMarker(projectDir = process.cwd()) {
 async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}) {
   const lockPath = projectLockPath(projectDir);
   const deadline = Date.now() + waitMs;
+  const maxAgeMs = lockMaxAgeMs();
   let announced = false;
   let transient = 0;
   for (;;) {
@@ -1583,8 +1613,8 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
     const holder = Number(seen);
     const age = before ? Date.now() - before.mtimeMs : 0;
     // An empty file is a holder between create and write — stale only if old.
-    // Past LOCK_MAX_AGE_MS any lock is stale: a recycled pid can look alive.
-    const stale = !unreadable && (age > LOCK_MAX_AGE_MS || (holder > 0 ? !pidAlive(holder) : age > 10_000));
+    // Past maxAgeMs any lock is stale: a recycled pid can look alive.
+    const stale = !unreadable && (age > maxAgeMs || (holder > 0 ? !pidAlive(holder) : age > 10_000));
     if (stale) {
       // Takeover is serialized by an exclusive claim: without it, two waiters
       // that both judged the same lock stale could each delete it — the second

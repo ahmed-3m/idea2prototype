@@ -123,7 +123,7 @@ Value flags accept both `--flag value` and `--flag=value`, and `--help` or `-h` 
 - **`data/<name>.json.corrupt-<ts>` appeared** → a store failed to parse on read; the original bytes are preserved in that file and the process started empty with a stderr note. Recovery is manual (inspect, fix, rename back) — the tool never auto-wipes.
 - **`command not found: i2p`** → not globally installed; use your row in the install→invocation table.
 - **Node too old** → engine needs >= 18.17 (package.json engines); the `skills` CLI additionally >= 22.20.
-- **Tests cut off too soon, or a slow suite in `verify`** → set `I2P_TEST_TIMEOUT_MS` to a whole number of milliseconds >= 100 (default 15000). It is the test budget for `check` and `verify` — of one test on Node 24 and newer, of one test FILE on Node 22 and older, whose runner applies it to the whole file — and the spawn budget scales with it (10s floor, 30-minute ceiling). Anything else stops the run: `I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100`.
+- **Tests cut off too soon, or a slow suite in `verify`** → set `I2P_TEST_TIMEOUT_MS` to a whole number of milliseconds >= 100 (default 15000). It is the test budget for `check` and `verify` — of one test on Node 24+, of one test FILE on Node 20.11–22 whose runner applies it to the whole file (on Node < 20.11 the runner lacks `--test-timeout`, so the knob sets only the whole-run spawn budget and prints a stderr warning when explicitly set) — and the spawn budget scales with it (10s floor, 30-minute ceiling). Anything else stops the run: `I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100`.
 
 ## Pins, upgrades, OS, network
 

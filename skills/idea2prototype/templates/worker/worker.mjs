@@ -91,8 +91,10 @@ const HANDLERS = {
   },
 };
 
+// defineProperty so a type named "__proto__" becomes an own data property
+// instead of mutating HANDLERS' prototype (which Object.hasOwn would miss).
 export function registerHandler(type, handler) {
-  HANDLERS[type] = handler;
+  Object.defineProperty(HANDLERS, type, { value: handler, writable: true, enumerable: true, configurable: true });
 }
 
 export async function reset() {
