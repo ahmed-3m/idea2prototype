@@ -717,12 +717,18 @@ async function checkRoutesVsManifest(projectDir, marker) {
 // the project's own and is not judged against the route contract.
 const hasRouteLoader = (marker) => marker?.template === 'web' || marker?.template === 'api';
 
-// Strip comments and string literals before scanning for static `export default`
-// so commented-out or quoted examples are not mistaken for real exports.
-// Single/double quotes stop at an unescaped newline so a quote inside a regex
-// literal (e.g. /'/) can never swallow a real `export default` on a later line.
+// Strip comments, string literals, and regex literals before scanning for
+// static `export default` so commented-out or quoted examples are not mistaken
+// for real exports, while regexes like /\/*/ or /'/ never swallow later lines.
+const REGEX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'instanceof', 'typeof', 'void',
+  'delete', 'new', 'yield', 'await', 'else', 'do', 'export', 'default',
+]);
+const REGEX_BEFORE_PUNCT = new Set('({}[,:;?=!&|^~+*-/%<>'.split(''));
+
 function stripJsCommentsAndStrings(src) {
   let out = '';
+  let regexAllowed = true;
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     const next = src[i + 1];
@@ -737,6 +743,28 @@ function stripJsCommentsAndStrings(src) {
       }
       i++; // skip closing '/'
       out += ' ';
+    } else if (ch === '/' && regexAllowed) {
+      i++;
+      let inClass = false;
+      while (i < src.length && src[i] !== '\n') {
+        if (src[i] === '\\' && i + 1 < src.length && src[i + 1] !== '\n') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '[') inClass = true;
+        else if (src[i] === ']') inClass = false;
+        else if (src[i] === '/' && !inClass) break;
+        i++;
+      }
+      if (src[i] === '/') {
+        while (i + 1 < src.length && /[a-z]/i.test(src[i + 1])) i++;
+        out += ' ';
+      } else if (src[i] === '\n') {
+        out += '\n';
+      } else {
+        out += ' ';
+      }
+      regexAllowed = false;
     } else if (ch === "'" || ch === '"') {
       const quote = ch;
       i++;
@@ -745,6 +773,7 @@ function stripJsCommentsAndStrings(src) {
         i++;
       }
       out += src[i] === '\n' ? '\n' : ' ';
+      regexAllowed = false;
     } else if (ch === '`') {
       i++;
       while (i < src.length && src[i] !== '`') {
@@ -753,8 +782,29 @@ function stripJsCommentsAndStrings(src) {
         i++;
       }
       out += ' ';
+      regexAllowed = false;
+    } else if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[A-Za-z0-9_$]/.test(src[end])) end++;
+      const word = src.slice(i, end);
+      out += word;
+      regexAllowed = REGEX_KEYWORDS.has(word);
+      i = end - 1;
+    } else if (/[0-9]/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[0-9A-Za-z_.]/.test(src[end])) end++;
+      out += src.slice(i, end);
+      regexAllowed = false;
+      i = end - 1;
+    } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      out += ch + next;
+      regexAllowed = false;
+      i++;
     } else {
       out += ch;
+      if (!/\s/.test(ch)) {
+        regexAllowed = ch !== ')' && ch !== ']' && REGEX_BEFORE_PUNCT.has(ch);
+      }
     }
   }
   return out;
@@ -898,15 +948,8 @@ import { pathToFileURL } from 'node:url';
 const marker = ${JSON.stringify(marker)};
 const names = ${JSON.stringify(names)};
 ${routeDefect.toString()}
-const notes = [];
-const files = [];
-const seenFiles = new Set();
-const addFile = (f) => {
-  const label = 'routes/' + f;
-  if (!seenFiles.has(label)) {
-    seenFiles.add(label);
-    files.push(label);
-  }
+const record = (fs, note) => {
+  writeSync(2, '\\n' + marker + ':FINDING:' + JSON.stringify({ files: fs.map((f) => 'routes/' + f), note }) + '\\n');
 };
 const seen = new Map();
 for (const file of names) {
@@ -915,8 +958,7 @@ for (const file of names) {
   try {
     mod = await import(pathToFileURL(join(process.cwd(), 'routes', file)).href);
   } catch (err) {
-    addFile(file);
-    notes.push('routes/' + file + ': import failed: ' + String(err?.message ?? err));
+    record([file], 'routes/' + file + ': import failed: ' + String(err?.message ?? err));
     continue;
   }
   if (!Object.hasOwn(mod, 'default')) continue;
@@ -925,8 +967,7 @@ for (const file of names) {
     try {
       const defect = routeDefect(route);
       if (defect) {
-        addFile(file);
-        notes.push('routes/' + file + ': skipped — ' + defect);
+        record([file], 'routes/' + file + ': skipped — ' + defect);
         continue;
       }
       // matchRoute reads every ":name" segment as one wildcard, so two paths
@@ -936,26 +977,27 @@ for (const file of names) {
       const prior = seen.get(key);
       if (prior) {
         if (parts.join('/') === prior.parts) {
-          addFile(prior.file);
-          addFile(file);
-          notes.push(prior.file === file
-            ? 'routes/' + file + ' declares "' + prior.path + '" twice'
-            : 'routes/' + prior.file + ' and routes/' + file + ' both declare "' + prior.path + '"');
+          record(
+            [prior.file, file],
+            prior.file === file
+              ? 'routes/' + file + ' declares "' + prior.path + '" twice'
+              : 'routes/' + prior.file + ' and routes/' + file + ' both declare "' + prior.path + '"',
+          );
         } else {
-          addFile(file);
-          addFile(prior.file);
-          notes.push('routes/' + file + ' is shadowed by routes/' + prior.file + ': "' + route.path + '" matches the same requests as "' + prior.path + '"');
+          record(
+            [file, prior.file],
+            'routes/' + file + ' is shadowed by routes/' + prior.file + ': "' + route.path + '" matches the same requests as "' + prior.path + '"',
+          );
         }
         continue;
       }
       seen.set(key, { file, path: route.path, parts: parts.join('/') });
     } catch (err) {
-      addFile(file);
-      notes.push('routes/' + file + ': skipped — ' + String(err?.message ?? err));
+      record([file], 'routes/' + file + ': skipped — ' + String(err?.message ?? err));
     }
   }
 }
-writeSync(2, '\\n' + marker + ':DONE:' + JSON.stringify({ notes, files }) + '\\n');
+writeSync(2, '\\n' + marker + ':DONE\\n');
 process.exit(0);
 `;
 
@@ -963,18 +1005,34 @@ process.exit(0);
     cwd: projectDir,
     encoding: 'utf8',
     timeout: 15_000,
+    killSignal: 'SIGKILL',
     maxBuffer: 16 * 1024 * 1024,
   });
   const childStdout = res.stdout ?? '';
   const rawStderr = (res.stderr ?? '').replaceAll('\r\n', '\n');
-  let done = null;
+  let done = false;
   let lastStarted = null;
+  const notes = [];
+  const files = [];
+  const seenFiles = new Set();
+  const addFile = (label) => {
+    if (!seenFiles.has(label)) {
+      seenFiles.add(label);
+      files.push(label);
+    }
+  };
   const forwarded = [];
   for (const line of rawStderr.split('\n')) {
     if (line.startsWith(`${marker}:START:`)) {
       try { lastStarted = JSON.parse(line.slice(marker.length + 7)); } catch {}
-    } else if (line.startsWith(`${marker}:DONE:`)) {
-      try { done = JSON.parse(line.slice(marker.length + 6)); } catch {}
+    } else if (line.startsWith(`${marker}:FINDING:`)) {
+      try {
+        const f = JSON.parse(line.slice(marker.length + 9));
+        for (const label of f.files ?? []) addFile(label);
+        if (f.note) notes.push(f.note);
+      } catch {}
+    } else if (line === `${marker}:DONE`) {
+      done = true;
     } else {
       forwarded.push(line);
     }
@@ -983,13 +1041,16 @@ process.exit(0);
   const cleanStderr = forwarded.join('\n').trim();
   if (cleanStderr) process.stderr.write(`${cleanStderr}\n`);
 
-  if (done) return done;
+  if (done) return { notes, files };
   const active = lastStarted ? `routes/${lastStarted}` : 'routes/*.mjs';
+  addFile(active);
   if (res.error?.code === 'ETIMEDOUT') {
-    return { notes: [`${active}: import timed out after 15s`], files: [active] };
+    notes.push(`${active}: import timed out (combined route imports exceeded 15s)`);
+    return { notes, files };
   }
   const reason = res.error ? String(res.error.message ?? res.error) : `exited with status ${res.status ?? res.signal ?? 'unknown'}`;
-  return { notes: [`${active}: import failed: ${reason}`], files: [active] };
+  notes.push(`${active}: import failed: ${reason}`);
+  return { notes, files };
 }
 
 async function stepSyntax(projectDir, marker) {
@@ -1372,11 +1433,16 @@ async function stepBoot(projectDir, testsStep, marker) {
   // boots a different app than `verify` from inside it.
   const previousCwd = process.cwd();
   process.chdir(projectDir);
+  // Keep project import/boot output off stdout so `check --json` stays valid
+  // JSON, forwarding all arguments so callback-based `stdout.write` resolves.
+  const origStdoutWrite = process.stdout.write;
+  process.stdout.write = (...args) => process.stderr.write(...args);
   try {
     // Library projects have no server to probe — boot = import the public API.
     if (marker?.template === 'library') return await bootLibrary(projectDir);
     return await bootServer(projectDir, marker);
   } finally {
+    process.stdout.write = origStdoutWrite;
     process.chdir(previousCwd);
   }
 }

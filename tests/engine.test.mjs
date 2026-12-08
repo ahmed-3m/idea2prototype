@@ -3404,6 +3404,10 @@ test('route contract: a route that awaits stdout.write callback still passes che
   );
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
+  // Review of Loop G1b (CodeRabbit Major): boot also imports routes in-process,
+  // so check --json must keep route stdout off stdout and stay valid JSON.
+  const { stdout: jsonOut } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(jsonOut).status, 'PASS');
 });
 
 // Review of Loop G1 (CodeRabbit Major): a route that blocks synchronously at
@@ -3454,4 +3458,64 @@ test('route contract: doctor ignores commented-out and string-literal default ex
     .checks.find((c) => c.name === 'route-exports');
   assert.equal(check.status, 'warn');
   assert.equal(check.detail, 'routes/helper.mjs has no default export');
+});
+
+// Review of Loop G1b (Bugbot High + Medium, CodeRabbit): a route that traps
+// SIGTERM and stalls must still be killed via SIGKILL on the 15s deadline,
+// earlier route findings must not be lost when a later route times out, and
+// the timeout note must reflect the shared 15s import budget.
+test('route contract: a SIGTERM-ignoring hang is killed by SIGKILL and earlier findings survive timeout', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'a-bad.mjs'),
+    'export default { methods: { GET: async () => [200, {}] } };\n',
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'z-sigterm.mjs'),
+    "process.on('SIGTERM', () => {});\nsetInterval(() => {}, 60_000);\nawait new Promise(() => {});\nexport default { path: '/api/z', methods: { GET: async () => [200, {}] } };\n",
+  );
+  const res = spawnSync(process.execPath, [SCRIPT, 'check', '--json'], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 25_000,
+  });
+  assert.ifError(res.error);
+  const report = JSON.parse(res.stdout);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(report.status, 'FAIL');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/a-bad.mjs, routes/z-sigterm.mjs');
+  assert.equal(syntax.notes[0], 'routes/a-bad.mjs: skipped — route object has no path string');
+  assert.equal(syntax.notes[1], 'routes/z-sigterm.mjs: import timed out (combined route imports exceeded 15s)');
+});
+
+// Review of Loop G1b (Bugbot Low): regex literals containing /* or // (such as
+// /\/*/ or /https?:\/\//) must not open fake comments that hide export default,
+// while a real block comment after a division expression is still stripped.
+test('route contract: doctor handles regex literals containing /* or // before export default', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'regex-comment.mjs'),
+    [
+      'const re = /\\/*/;',
+      'const url = /https?:\\/\\//;',
+      'const cls = /[/*]/;',
+      "export default { path: '/api/re', methods: { GET: async () => [200, { ok: re.test('/') && url.test('http://x') && cls.test('*') }] } };",
+      '',
+    ].join('\n'),
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'div-comment.mjs'),
+    [
+      'export const ratio = 10 / 2;',
+      "/* export default { path: '/api/nope', methods: {} }; */",
+      '',
+    ].join('\n'),
+  );
+  const check = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout)
+    .checks.find((c) => c.name === 'route-exports');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/div-comment.mjs has no default export');
 });
