@@ -18,8 +18,8 @@
 // FILE on Node 20.11–20.x and 21.2–23; on older Nodes without --test-timeout
 // (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
 // scales with it on all Nodes).
-import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -372,19 +372,39 @@ function lockMaxAgeMs() {
 }
 
 async function writeLockMeta(lockPath, maxAgeMs) {
+  const metaPath = `${lockPath}.meta`;
   try {
-    const st = await stat(lockPath, { bigint: true });
-    await writeFile(
-      `${lockPath}.meta`,
-      JSON.stringify({ pid: process.pid, dev: String(st.dev), ino: String(st.ino), maxAgeMs }),
-    );
-  } catch {}
+    const st = await lstat(lockPath, { bigint: true });
+    if (!st.isFile()) return false;
+    const payload = JSON.stringify({ pid: process.pid, dev: String(st.dev), ino: String(st.ino), maxAgeMs });
+    try {
+      await writeFile(metaPath, payload, { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      const mst = await lstat(metaPath, { bigint: true });
+      if (!mst.isFile() || mst.uid !== st.uid) return false;
+      await unlink(metaPath);
+      await writeFile(metaPath, payload, { flag: 'wx', mode: 0o600 });
+      return true;
+    }
+  } catch {
+    return false;
+  }
 }
 
 async function readLockMaxAgeMs(lockPath, st, holder) {
   if (!st || !(holder > 0)) return null;
+  const metaPath = `${lockPath}.meta`;
+  let fh;
   try {
-    const meta = JSON.parse(await readFile(`${lockPath}.meta`, 'utf8'));
+    const mst = await lstat(metaPath, { bigint: true });
+    if (!mst.isFile() || mst.uid !== st.uid || mst.size > 4096n) return null;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fh = await open(metaPath, flags);
+    const fst = await fh.stat({ bigint: true });
+    if (!fst.isFile() || fst.uid !== st.uid || fst.size > 4096n) return null;
+    const meta = JSON.parse(await fh.readFile('utf8'));
     if (
       meta?.pid === holder
       && meta.dev === String(st.dev)
@@ -395,7 +415,9 @@ async function readLockMaxAgeMs(lockPath, st, holder) {
     ) {
       return meta.maxAgeMs;
     }
-  } catch {}
+  } catch {} finally {
+    await fh?.close().catch(() => {});
+  }
   return null;
 }
 
@@ -1870,7 +1892,10 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
         const now = await stat(lockPath, { bigint: true }).catch(() => null);
         const same = now && now.ino === before.ino && now.mtimeNs === before.mtimeNs;
         if (same && (await readFile(lockPath, 'utf8').catch(() => null)) === seen) {
-          await rm(`${lockPath}.meta`, { force: true });
+          const mst = await lstat(`${lockPath}.meta`, { bigint: true }).catch(() => null);
+          if (mst?.isFile() && mst.uid === before.uid) {
+            await unlink(`${lockPath}.meta`).catch(() => {});
+          }
           await rm(lockPath, { force: true });
         }
       } finally {
@@ -1888,17 +1913,20 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
     await new Promise((r) => setTimeout(r, 100));
   }
   // die() exits without unwinding finally blocks — the exit hook covers it.
+  let ownMeta = false;
   const release = () => {
-    try {
-      unlinkSync(`${lockPath}.meta`);
-    } catch {}
+    if (ownMeta) {
+      try {
+        unlinkSync(`${lockPath}.meta`);
+      } catch {}
+    }
     try {
       unlinkSync(lockPath);
     } catch {}
   };
   process.once('exit', release);
   try {
-    await writeLockMeta(lockPath, ownMaxAgeMs);
+    ownMeta = await writeLockMeta(lockPath, ownMaxAgeMs);
     return await fn();
   } finally {
     process.off('exit', release);

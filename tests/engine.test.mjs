@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, cp, symlink, utimes, chmod, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, cp, symlink, utimes, chmod, stat, lstat } from 'node:fs/promises';
 import { realpathSync, existsSync, readdirSync } from 'node:fs';
 import { request } from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
@@ -2005,6 +2005,128 @@ test('a live holder records its raised lock budget so default-env add and doctor
   const recovered = await i2p(['add', 'rate-limit'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
   assert.doesNotMatch(recovered.stderr, /waiting for another run/);
   assert.equal(existsSync(metaPath), false);
+});
+
+// Security review of Loop F8 (Cursor Security): `.meta` lives in the shared OS
+// temp dir alongside `.lock`, so it must be created exclusively (`wx`) and
+// never follow symlinks or crash takeover when a non-file obstacle occupies
+// `${lockPath}.meta`.
+test('lock meta sidecar replaces a stale regular file and tolerates a non-file obstacle during takeover', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const sigDir = await mkdtemp(join(tmpdir(), 'i2p-meta-sig-'));
+  t.after(() => rm(sigDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const readyFile = join(sigDir, 'ready');
+  const releaseFile = join(sigDir, 'release');
+  t.after(() => writeFile(releaseFile, 'go').catch(() => {}));
+  await writeFile(join(projectDir, 'tests', 'zz-hold.test.mjs'), [
+    "import test from 'node:test';",
+    "import { existsSync, writeFileSync } from 'node:fs';",
+    "test('hold lock briefly', async () => {",
+    "  writeFileSync(process.env.I2P_HOLD_READY, 'ready');",
+    '  const stop = Date.now() + 25_000;',
+    '  while (Date.now() < stop && !existsSync(process.env.I2P_HOLD_RELEASE)) {',
+    '    await new Promise((r) => setTimeout(r, 50));',
+    '  }',
+    '});',
+    '',
+  ].join('\n'));
+
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
+  t.after(() => rm(lockPath, { recursive: true, force: true }));
+  t.after(() => rm(metaPath, { recursive: true, force: true }));
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  // 1. Stale regular `.meta` left behind after a crash is replaced by the new holder.
+  await writeFile(metaPath, JSON.stringify({ pid: 1, dev: '0', ino: '0', maxAgeMs: 2_400_000 }));
+  const holder = spawn(process.execPath, [SCRIPT, 'check'], {
+    cwd: projectDir,
+    env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000', I2P_HOLD_READY: readyFile, I2P_HOLD_RELEASE: releaseFile },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const holderExited = new Promise((resolve) => holder.once('exit', resolve));
+  let holderErr = '';
+  holder.stderr.on('data', (c) => { holderErr += c; });
+  t.after(() => holder.kill());
+
+  const readyDeadline = Date.now() + 25_000;
+  while (Date.now() < readyDeadline && holder.exitCode === null && !existsSync(readyFile)) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(readyFile), `holder never reached test: ${holderErr}`);
+  const st = await stat(lockPath, { bigint: true });
+  const freshMeta = JSON.parse(await readFile(metaPath, 'utf8'));
+  assert.equal(freshMeta.pid, holder.pid);
+  assert.equal(freshMeta.dev, String(st.dev));
+  assert.equal(freshMeta.ino, String(st.ino));
+  assert.equal(freshMeta.maxAgeMs, 2_400_000);
+  await writeFile(releaseFile, 'go');
+  assert.equal(await holderExited, 0, holderErr);
+  assert.equal(existsSync(metaPath), false);
+
+  // 2. Non-file obstacle (directory) at `.meta` must neither break stale takeover nor be deleted.
+  await writeFile(lockPath, '2147483646');
+  await mkdir(metaPath);
+  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.doesNotMatch(stderr, /waiting for another run/);
+  assert.equal((await lstat(metaPath)).isDirectory(), true, 'non-file .meta obstacle must not be removed');
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+});
+
+test('lock meta sidecar never follows a pre-planted symlink on write, read, or release', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const victimDir = await mkdtemp(join(tmpdir(), 'i2p-meta-sym-'));
+  t.after(() => rm(victimDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const canary = join(victimDir, 'canary.txt');
+  await writeFile(canary, 'do-not-overwrite\n');
+
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
+  t.after(() => rm(lockPath, { force: true }));
+  t.after(() => rm(metaPath, { force: true }));
+
+  try {
+    await symlink(canary, metaPath);
+  } catch (err) {
+    t.skip(`symlink unavailable here (${err.code})`);
+    return;
+  }
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  // Write + release must not follow or unlink the pre-planted symlink.
+  await i2p(['check'], { cwd: projectDir, env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000' } });
+  assert.equal(await readFile(canary, 'utf8'), 'do-not-overwrite\n', 'symlink target must not be overwritten');
+  assert.equal((await lstat(metaPath)).isSymbolicLink(), true, 'pre-planted symlink must not be unlinked');
+
+  // Read must not follow a symlink even if its target holds valid generation-matched JSON.
+  await writeFile(lockPath, String(process.pid));
+  const st = await stat(lockPath, { bigint: true });
+  const old = new Date(Date.now() - 35 * 60_000);
+  await utimes(lockPath, old, old);
+  await writeFile(canary, JSON.stringify({
+    pid: process.pid,
+    dev: String(st.dev),
+    ino: String(st.ino),
+    maxAgeMs: 2_400_000,
+  }));
+  const doc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(doc.stdout, /lock\s+WARN\s+stale lock file \(35m old, pid \d+ — exceeds 30m limit\)/);
+
+  // Stale takeover must also leave the symlink untouched while recovering the dead lock.
+  await writeFile(lockPath, '2147483646');
+  await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.equal((await lstat(metaPath)).isSymbolicLink(), true, 'stale takeover must not unlink a symlink .meta');
 });
 
 // Review of H7 (CodeRabbit): when the lock cannot be created at all, add used
