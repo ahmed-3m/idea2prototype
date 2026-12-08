@@ -211,7 +211,7 @@ test('add auth-local keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /4 tests passed/); // 3 web + 1 auth
+  assert.match(stdout, /5 tests passed/); // 3 web + 2 auth
 });
 
 // Shared helper for the template-behavior tests: boot a scaffold's server as
@@ -333,7 +333,7 @@ test('add auth-local passes check twice in a row (re-check loop)', async (t) => 
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(second.stdout, /4 tests passed/);
+  assert.match(second.stdout, /5 tests passed/);
 });
 
 // HMAC key '' is public. An empty or whitespace-only data/.auth-secret used
@@ -415,6 +415,64 @@ test('auth-local generated tests never rewrite data/.auth-secret', async (t) => 
   assert.ok((await stat(secretPath)).mtimeMs < Date.now() - 24 * 60 * 60_000, 'data/.auth-secret was rewritten during check');
 });
 
+// REGRESSION: login of an unknown username used to skip scrypt, so it answered
+// ~30× faster than a wrong password and revealed which names were registered.
+// Both samples run the same scrypt and load slows both, so this is a lower
+// bound on the unknown path RELATIVE to the known path, never an upper bound
+// on wall time (the total-wall assertion removed from this suite was the
+// opposite kind). The scaffold's own suite must not measure time.
+test('auth-local login: an unknown username is not answered faster than a wrong password', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  const { port, stop } = await bootServer(t, projectDir);
+  const root = `http://127.0.0.1:${port}`;
+  const headers = { 'content-type': 'application/json' };
+  const username = `alice_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  const unknownBody = { username: 'no-such-user', password: 'wrong password!' };
+  const knownWrongBody = { username, password: 'wrong password!' };
+  // From before fetch to after the body is read, in this process.
+  const timedLogin = async (body) => {
+    const started = performance.now();
+    const res = await fetch(`${root}/api/auth/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    await res.text();
+    return { ms: performance.now() - started, status: res.status };
+  };
+  const median = (samples) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  try {
+    const register = await fetch(`${root}/api/auth/register`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ username, password: 'correct horse battery' }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(register.status, 201);
+    await timedLogin(unknownBody); // warm-up, discarded
+    await timedLogin(knownWrongBody);
+    const unknownTimes = [];
+    const knownTimes = [];
+    for (let i = 0; i < 7; i++) {
+      const unknown = await timedLogin(unknownBody);
+      const known = await timedLogin(knownWrongBody);
+      assert.equal(unknown.status, 401);
+      assert.equal(known.status, 401);
+      unknownTimes.push(unknown.ms);
+      knownTimes.push(known.ms);
+    }
+    const u = median(unknownTimes);
+    const k = median(knownTimes);
+    assert.ok(u >= k / 4, `unknown username answered in ${u}ms, a wrong password in ${k}ms — the unknown-username path skips the hash`);
+  } finally {
+    await stop();
+  }
+});
+
 // Pins #19's composition story: stacking several features (auth + two CRUD
 // resources + rate-limit) on one scaffold must stay green out of the box.
 test('stacking multiple features keeps the project green', async (t) => {
@@ -425,7 +483,7 @@ test('stacking multiple features keeps the project green', async (t) => {
   await i2p(['add', 'rate-limit'], { cwd: projectDir });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /13 tests passed/); // 3 web + 1 auth + 3+3 crud + 3 rate-limit
+  assert.match(stdout, /14 tests passed/); // 3 web + 2 auth + 3+3 crud + 3 rate-limit
 });
 
 // Executes the SKILL.md "Composing features" worked example literally:
@@ -498,7 +556,7 @@ test('protected posts: non-object body still 400 with a session', async () => {
 
   const first = await i2p(['check'], { cwd: projectDir });
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(first.stdout, /6 tests passed/); // 3 web + 1 auth + 2 protected posts
+  assert.match(first.stdout, /7 tests passed/); // 3 web + 2 auth + 2 protected posts
   // The unique-username pattern must also survive a re-check (data persists).
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
@@ -522,7 +580,34 @@ test('add cors keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'cors' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /6 tests passed/); // 3 web + 3 cors
+  assert.match(stdout, /9 tests passed/); // 3 web + 6 cors
+});
+
+// REGRESSION: cors({ credentials: true }) with the default origin '*' used to
+// import cleanly, so check PASSed while browsers rejected the header pair.
+// The wrapper throws at call time, so the route fails at import and the
+// syntax step names the file.
+test('cors credentials with wildcard origin fails check at import', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { feature: 'cors' });
+  await writeFile(join(projectDir, 'routes', 'creds.mjs'), [
+    "import { cors } from './cors.mjs';",
+    'cors({ credentials: true });',
+    'export default {',
+    "  path: '/api/open',",
+    '  methods: { GET: async () => [200, { ok: true }] },',
+    '};',
+    '',
+  ].join('\n'));
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/creds.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/creds.mjs: import failed: cors({ credentials: true }) needs an explicit origin — browsers reject "*" together with access-control-allow-credentials',
+  ]);
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
 });
 
 test('add sse keeps the web project green', async (t) => {
@@ -2286,7 +2371,48 @@ test('add validation keeps the web project green and grows test count', async (t
   const projectDir = await scaffold(t, { feature: 'validation' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /14 tests passed/); // 3 web + 11 validation
+  assert.match(stdout, /16 tests passed/); // 3 web + 13 validation
+});
+
+// REGRESSION: validated({ count: 'integer' }) used to import cleanly, so check
+// PASSed and every request answered 400 blaming the client. The schema is
+// checked when the wrapper is created, so the route fails at import and the
+// syntax step names the file. A valid schema still passes check.
+test('validation bad schema fails check at import and a valid schema still passes', { timeout: 180_000 }, async (t) => {
+  const badDir = await scaffold(t, { feature: 'validation' });
+  await mkdir(join(badDir, 'routes'), { recursive: true });
+  await writeFile(join(badDir, 'routes', 'counted.mjs'), [
+    "import { validated } from '../validation.mjs';",
+    'export default {',
+    "  path: '/api/counted',",
+    "  methods: { POST: validated({ count: 'integer' })(async () => [200, { ok: true }]) },",
+    '};',
+    '',
+  ].join('\n'));
+  const report = await checkJson(badDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/counted.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/counted.mjs: import failed: invalid validation schema: field "count" has tag "integer" — use one of string, number, boolean, array, optionally ending in "?"',
+  ]);
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const goodDir = await scaffold(t, { feature: 'validation' });
+  await mkdir(join(goodDir, 'routes'), { recursive: true });
+  await writeFile(join(goodDir, 'routes', 'counted.mjs'), [
+    "import { validated } from '../validation.mjs';",
+    'export default {',
+    "  path: '/api/counted',",
+    "  methods: { POST: validated({ count: 'number' })(async () => [200, { ok: true }]) },",
+    '};',
+    '',
+  ].join('\n'));
+  const { stdout } = await i2p(['check'], { cwd: goodDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  assert.match(stdout, /16 tests passed/); // 3 web + 13 validation
 });
 
 test('add api-crud refuses validation as a reserved resource name (both add orders)', async (t) => {
@@ -2614,10 +2740,10 @@ test('on a Node whose test runner lacks --test-timeout, setting I2P_TEST_TIMEOUT
   const cleanEnv = { ...process.env };
   delete cleanEnv.NODE_TEST_CONTEXT;
   delete cleanEnv.I2P_TEST_TIMEOUT_MS;
-  const probe = spawnSync(process.execPath, ['--test', '--test-timeout=1000', 'a.test.mjs'], {
+  const probe = spawnSync(process.execPath, ['--test', '--test-timeout=30000', 'a.test.mjs'], {
     cwd: dir,
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: 45_000,
     env: cleanEnv,
   });
   if (probe.error) throw probe.error;
@@ -2643,6 +2769,11 @@ const LEAK_BY_SPAWN_BUDGET = {
     'the test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
   ],
 };
+// The family fixtures below use a 3000ms budget: Node 20.11-22 bound the
+// whole FILE by --test-timeout from the moment it starts loading, so a budget
+// near Node's own boot time can fire before any test reports and the verdict
+// becomes the bare timeout — a machine that booted slowly looked like a code
+// regression. 3000ms keeps boot comfortably inside the budget on loaded CI.
 const LEAK_BY_RUNNER = (file) => ({
   detail: `1 test passed, but ${file} never finished — a leaked handle, a test that never settles, or a file that needs more than the budget`,
   notes: [
@@ -2691,7 +2822,7 @@ test('tests that pass and then keep the process alive are diagnosed as a leaked 
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'a run that never finishes must fail');
   const step = testsStep(err);
@@ -2710,18 +2841,18 @@ test('a healthy test file slower than the whole-file budget is not reported as a
   if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole (--test-timeout is per test, or unsupported): the file below simply passes');
   const dir = await mkdtemp(join(tmpdir(), 'i2p-longfile-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
-  // Each slow test fits the 1000ms budget; together they outrun it. The
+  // Each slow test fits the 3000ms budget; together they outrun it. The
   // runner's clock starts when the file starts loading, so whether the first
   // slow test has reported by the cut depends on how fast Node booted: 1 or 2.
   await writeFile(join(dir, 'a.test.mjs'), [
     "import test from 'node:test';",
     "test('instant', () => {});",
-    "for (const n of [1, 2, 3]) test(`slow ${n}`, async () => { await new Promise((resolve) => setTimeout(resolve, 700)); });",
+    "for (const n of [1, 2, 3]) test(`slow ${n}`, async () => { await new Promise((resolve) => setTimeout(resolve, 1500)); });",
     '',
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'the file must exceed the budget');
   const step = testsStep(err);
@@ -2750,7 +2881,7 @@ test('a failing test is named even when a handle it left open keeps the run from
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);
@@ -2778,7 +2909,7 @@ test('a dash-led test file is still the file when the runner times it out', { ti
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'a run that never finishes must fail');
   const step = testsStep(err);
@@ -2814,7 +2945,7 @@ test('a failing test whose title ends with a test filename is still reported', {
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);
@@ -2837,7 +2968,7 @@ test('a top-level crash in one test file is not hidden when another file times o
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);
@@ -2863,7 +2994,7 @@ test('a file whose name ends with another test file name blames the timed-out fi
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);

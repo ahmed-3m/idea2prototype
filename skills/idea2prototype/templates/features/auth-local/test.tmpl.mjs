@@ -71,3 +71,41 @@ test('auth-local full session flow', async () => {
     await app.close();
   }
 });
+
+test('login refuses a non-string password with 401', async () => {
+  const app = await start(0);
+  const base = `http://127.0.0.1:${app.port}`;
+  // Unique identity per run: data/users.json persists between `check` runs,
+  // so a fixed username would 409 on the second run. Keep it <= 32 chars
+  // (route-side username validation).
+  const username = `bob_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  try {
+    const register = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'correct horse battery' }),
+    });
+    assert.equal(register.status, 201);
+
+    // A number, object, or array used to throw inside scrypt and answer 500
+    // (the Node message in the body) when the username existed. An unknown
+    // username with the same body answered 401. Both are invalid credentials.
+    const attempts = [
+      { username, password: 123 },
+      { username, password: { password: 'x' } },
+      { username, password: ['x'] },
+      { username: `nobody_${Date.now().toString(36)}`, password: 123 },
+    ];
+    for (const body of attempts) {
+      const res = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 401, JSON.stringify(body));
+      assert.equal((await res.json()).error, 'invalid credentials');
+    }
+  } finally {
+    await app.close();
+  }
+});
