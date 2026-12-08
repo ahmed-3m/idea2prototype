@@ -13,8 +13,13 @@
 //   idea2prototype list [--json]
 //
 // `check` prints a compact verdict (~10 lines) so an agent never reads raw logs.
-import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+// I2P_TEST_TIMEOUT_MS (whole milliseconds, 100–2147483647; default 15000) is the
+// test budget for `check` and `verify`: of one test on Node 24+, of one test
+// FILE on Node 20.11–20.x and 21.2–23; on older Nodes without --test-timeout
+// (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
+// scales with it on all Nodes).
+import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -112,6 +117,12 @@ async function cmdNew(rest) {
   }
 
   await cp(templateDir, target, { recursive: true });
+  // npm strips every file named `.gitignore` from the tarball, so the templates
+  // keep their ignore rules as `.gitignore.tmpl` and the scaffold gets the real
+  // dotfile here. Without this, npx/npm-installed scaffolds had none and
+  // `git add -A` staged data/users.json and the session-signing secret.
+  const ignoreTemplate = join(target, '.gitignore.tmpl');
+  if (existsSync(ignoreTemplate)) await rename(ignoreTemplate, join(target, '.gitignore'));
   await replacePlaceholders(target, {
     '{{name}}': name,
     '{{slug}}': slug,
@@ -289,6 +300,12 @@ async function addFeature(feature, def, opts) {
     die(`${feature} applies to ${def.appliesTo.join('/')} templates (this project: ${marker.template})`);
   }
 
+  // Only api-crud reads --resource. Accepting it on any other feature used to
+  // echo "added <feature> resource …" and store it in the marker.
+  if (feature !== 'api-crud' && opts.resource !== undefined) {
+    die(`--resource applies only to api-crud (e.g. --resource todos) — ${feature} takes no options`);
+  }
+
   if (feature === 'api-crud') {
     const resource = opts.resource ?? die('--resource <name> is required (e.g. --resource todos)');
     // lowercase-only is load-bearing: data/*.json and routes/*.mjs collide
@@ -333,15 +350,93 @@ async function cmdCheck(rest) {
   checkPositionalCount(opts, 1, 'check takes one optional directory (check [dir])');
   const target = resolveTargetDir(opts._[0]);
   await loadMarker(target); // target must be a idea2prototype project
-  return withProjectLock(target, CHECK_LOCK_WAIT_MS, () => runChecks(target, 'json' in opts, 'check'));
+  return withProjectLock(target, lockWaitMs(), () => runChecks(target, 'json' in opts, 'check'));
 }
 
-// A queued check waits out a full run of the one ahead of it: the 5-minute
-// test ceiling plus syntax and boot.
-const CHECK_LOCK_WAIT_MS = 15 * 60_000;
-// No legitimate run holds a project lock this long (a check tops out near 6
-// minutes), so an older lock is stale even if its pid was recycled.
-const LOCK_MAX_AGE_MS = 30 * 60_000;
+// A queued check/verify waits out a full run of the one ahead of it (at least
+// 15 minutes, or the raised spawn-budget ceiling plus 5 minutes for syntax and
+// boot). Past lockMaxAgeMs() (at least 30 minutes, or ceiling + 10 minutes) a
+// lock is stale even if its pid was recycled. The lock file itself stays a bare
+// PID so older pinned engines can still read it; the holder's stale-age limit
+// lives in a sibling `.meta` file bound to the lock's generation (pid + dev +
+// 64-bit ino) so a waiter or `doctor` with the default environment respects a
+// live raised-budget run without applying an old holder's budget to a successor.
+const LOCK_MAX_AGE_FLOOR_MS = 30 * 60_000;
+const LOCK_MAX_AGE_CEIL_MS = 40 * 60_000; // 30m spawn-budget ceiling + 10m margin
+
+function lockWaitMs() {
+  return Math.max(15 * 60_000, spawnBudgetCap(intendedTimeoutMs()) + 5 * 60_000);
+}
+function lockMaxAgeMs() {
+  return Math.max(LOCK_MAX_AGE_FLOOR_MS, spawnBudgetCap(intendedTimeoutMs()) + 10 * 60_000);
+}
+
+async function writeExclusive(path, data) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await writeFile(path, data, { flag: 'wx' });
+      return;
+    } catch (err) {
+      // Windows: recreating a file another process just unlinked or still has
+      // open fails transiently with delete-pending EPERM/EACCES/EBUSY.
+      if (['EPERM', 'EACCES', 'EBUSY'].includes(err?.code) && attempt < 25) {
+        await new Promise((r) => setTimeout(r, 20));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function writeLockMeta(lockPath, maxAgeMs) {
+  const metaPath = `${lockPath}.meta`;
+  try {
+    const st = await lstat(lockPath, { bigint: true });
+    if (!st.isFile()) return false;
+    const payload = JSON.stringify({ pid: process.pid, dev: String(st.dev), ino: String(st.ino), maxAgeMs });
+    try {
+      await writeExclusive(metaPath, payload);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      const mst = await lstat(metaPath, { bigint: true });
+      if (!mst.isFile() || mst.uid !== st.uid) return false;
+      await unlink(metaPath);
+      await writeExclusive(metaPath, payload);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function readLockMaxAgeMs(lockPath, st, holder) {
+  if (!st || !(holder > 0)) return null;
+  const metaPath = `${lockPath}.meta`;
+  let fh;
+  try {
+    const mst = await lstat(metaPath, { bigint: true });
+    if (!mst.isFile() || mst.uid !== st.uid || mst.size > 4096n) return null;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fh = await open(metaPath, flags);
+    const fst = await fh.stat({ bigint: true });
+    if (!fst.isFile() || fst.uid !== st.uid || fst.size > 4096n) return null;
+    const meta = JSON.parse(await fh.readFile('utf8'));
+    if (
+      meta?.pid === holder
+      && meta.dev === String(st.dev)
+      && meta.ino === String(st.ino)
+      && Number.isInteger(meta.maxAgeMs)
+      && meta.maxAgeMs >= LOCK_MAX_AGE_FLOOR_MS
+      && meta.maxAgeMs <= LOCK_MAX_AGE_CEIL_MS
+    ) {
+      return meta.maxAgeMs;
+    }
+  } catch {} finally {
+    await fh?.close().catch(() => {});
+  }
+  return null;
+}
 
 // verify: run the same verdict on ANY Node project — used to judge projects
 // this tool never scaffolded (benchmark control arm, external code).
@@ -349,7 +444,7 @@ async function cmdVerify(rest) {
   const opts = parseFlags(rest, [], ['json']);
   checkPositionalCount(opts, 1, 'verify takes one optional directory (verify [dir])');
   const target = resolveTargetDir(opts._[0]);
-  return withProjectLock(target, CHECK_LOCK_WAIT_MS, () => runChecks(target, 'json' in opts, 'verify'));
+  return withProjectLock(target, lockWaitMs(), () => runChecks(target, 'json' in opts, 'verify'));
 }
 
 // ---------------------------------------------------------------------------
@@ -370,9 +465,11 @@ async function runDoctor(projectDir, marker, asJson) {
   checks.push(checkEngine(marker));
   checks.push(await checkLock(projectDir));
   checks.push(await checkStores(projectDir));
-  checks.push(await checkCheckScript(projectDir));
+  checks.push(await checkCheckScript(projectDir, marker));
+  checks.push(checkGitignore(projectDir));
   checks.push(await checkSpec(projectDir));
   checks.push(await checkRoutesVsManifest(projectDir, marker));
+  checks.push(await checkRouteExports(projectDir, marker));
 
   const warnCount = checks.filter((c) => c.status === 'warn').length;
   const summary = warnCount > 0 ? 'WARN' : 'PASS';
@@ -476,7 +573,7 @@ async function checkLock(projectDir) {
   const lockPath = projectLockPath(projectDir);
   let st;
   try {
-    st = await stat(lockPath);
+    st = await stat(lockPath, { bigint: true });
   } catch (err) {
     // only a genuinely missing path means "no lock" — an unreadable one is a
     // diagnosis, not absence
@@ -485,7 +582,7 @@ async function checkLock(projectDir) {
     }
     return { name: 'lock', status: 'warn', detail: `lock file unreadable (${err?.code ?? err})` };
   }
-  const age = Date.now() - st.mtimeMs;
+  const age = Date.now() - Number(st.mtimeMs);
   const ageSec = Math.round(age / 1000);
   const ageStr = ageSec >= 60 ? `${Math.round(ageSec / 60)}m` : `${ageSec}s`;
   let holder = 0;
@@ -496,10 +593,11 @@ async function checkLock(projectDir) {
     // lock must never be judged stale on a read failure)
     return { name: 'lock', status: 'warn', detail: `lock file exists but is unreadable (${ageStr} old)` };
   }
-  const stale = age > LOCK_MAX_AGE_MS || (holder > 0 ? !pidAlive(holder) : age > 10_000);
+  const maxAgeMs = (await readLockMaxAgeMs(lockPath, st, holder)) ?? lockMaxAgeMs();
+  const stale = age > maxAgeMs || (holder > 0 ? !pidAlive(holder) : age > 10_000);
   if (stale) {
-    const reason = age > LOCK_MAX_AGE_MS
-      ? `exceeds ${Math.round(LOCK_MAX_AGE_MS / 60_000)}m limit`
+    const reason = age > maxAgeMs
+      ? `exceeds ${Math.round(maxAgeMs / 60_000)}m limit`
       : (holder > 0 && !pidAlive(holder) ? `pid ${holder} dead` : 'empty and old');
     return {
       name: 'lock',
@@ -538,7 +636,7 @@ async function checkStores(projectDir) {
   };
 }
 
-async function checkCheckScript(projectDir) {
+async function checkCheckScript(projectDir, marker) {
   const pkgPath = join(projectDir, 'package.json');
   let pkg;
   try {
@@ -553,8 +651,30 @@ async function checkCheckScript(projectDir) {
   // The two documented pin forms, exactly: a node run of THIS engine's script
   // file, or a versioned npx of THIS package — anything else is not a pin.
   const cmd = checkCmd.trim();
-  const isEnginePath = /^node\s+(".+?idea2prototype\.mjs"|\S*idea2prototype\.mjs)\s+check$/i.test(cmd);
+  const enginePin = /^node\s+("(.+?idea2prototype\.mjs)"|(\S*idea2prototype\.mjs))\s+check$/i.exec(cmd);
+  const isEnginePath = enginePin !== null;
   const isNpxRegistry = new RegExp(`^npx\\s+-y\\s+${PKG_NAME.replace(/[\/@]/g, (c) => '\\' + c)}@\\d+\\.\\d+\\.\\d+\\s+check$`).test(cmd);
+  // A path pin means "the engine that built this scaffold" — re-pinning to the
+  // running engine would silently upgrade it. The clone moved, the scaffold
+  // reached another machine, or a versioned plugin cache was pruned, and
+  // `npm run check` then dies with a raw module-not-found stack. Use the
+  // marker's x.y.z version; anything else falls back to the running VERSION.
+  const pinnedPath = enginePin?.[2] ?? enginePin?.[3];
+  // npm runs scripts.check with cwd = projectDir, so a relative pin resolves
+  // against the project, not against the caller's cwd (`doctor <dir>`).
+  if (pinnedPath && !existsSync(resolve(projectDir, pinnedPath))) {
+    const markerVersion = marker?.version;
+    const pin = typeof markerVersion === 'string' && /^\d+\.\d+\.\d+$/.test(markerVersion) ? markerVersion : VERSION;
+    return {
+      name: 'check-script',
+      status: 'warn',
+      detail: `scripts.check pins an engine file that no longer exists: "${pinnedPath}"`,
+      notes: [
+        `re-pin to the registry — works on any machine: npm pkg set scripts.check="npx -y ${PKG_NAME}@${pin} check"`,
+        `(or @latest, to upgrade the scaffold's check)`,
+      ],
+    };
+  }
   if (isEnginePath || isNpxRegistry) {
     return {
       name: 'check-script',
@@ -567,6 +687,21 @@ async function checkCheckScript(projectDir) {
     status: 'warn',
     detail: `scripts.check is mangled: "${checkCmd}"`,
   };
+}
+
+// npm pack strips a file named `.gitignore`, so a published scaffold can arrive
+// without one. Present-but-edited (even without `data/`) is the user's file:
+// pass, never warn.
+function checkGitignore(projectDir) {
+  if (!existsSync(join(projectDir, '.gitignore'))) {
+    return {
+      name: 'gitignore',
+      status: 'warn',
+      detail: '.gitignore is missing',
+      notes: ['npm pack strips a file named .gitignore, so a published scaffold can arrive without one — add data/, node_modules/, .env, and uploads/'],
+    };
+  }
+  return { name: 'gitignore', status: 'pass', detail: '.gitignore present' };
 }
 
 async function checkSpec(projectDir) {
@@ -636,10 +771,167 @@ async function checkRoutesVsManifest(projectDir, marker) {
   };
 }
 
+// Only the server templates load routes/*.mjs. Elsewhere such a folder is
+// the project's own and is not judged against the route contract.
+const hasRouteLoader = (marker) => marker?.template === 'web' || marker?.template === 'api';
+
+// Strip comments, string literals, and regex literals before scanning for
+// static `export default` so commented-out or quoted examples are not mistaken
+// for real exports, while regexes like /\/*/ or /'/ never swallow later lines.
+const REGEX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'instanceof', 'typeof', 'void',
+  'delete', 'new', 'yield', 'await', 'else', 'do', 'export', 'default',
+]);
+const REGEX_BEFORE_PUNCT = new Set('({}[,:;?=!&|^~+*-/%<>'.split(''));
+
+function stripJsCommentsAndStrings(src) {
+  let out = '';
+  let regexAllowed = true;
+  let pendingFor = false;
+  let forParenDepth = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+      if (i < src.length) out += '\n';
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      i++; // skip closing '/'
+      out += ' ';
+    } else if (ch === '/' && regexAllowed) {
+      i++;
+      let inClass = false;
+      while (i < src.length && src[i] !== '\n') {
+        if (src[i] === '\\' && i + 1 < src.length && src[i + 1] !== '\n') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '[') inClass = true;
+        else if (src[i] === ']') inClass = false;
+        else if (src[i] === '/' && !inClass) break;
+        i++;
+      }
+      if (src[i] === '/') {
+        while (i + 1 < src.length && /[a-z]/i.test(src[i + 1])) i++;
+        out += ' ';
+      } else if (src[i] === '\n') {
+        out += '\n';
+      } else {
+        out += ' ';
+      }
+      regexAllowed = false;
+      pendingFor = false;
+    } else if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i++;
+      while (i < src.length && src[i] !== quote && src[i] !== '\n') {
+        if (src[i] === '\\') i++;
+        i++;
+      }
+      out += src[i] === '\n' ? '\n' : ' ';
+      regexAllowed = false;
+      pendingFor = false;
+    } else if (ch === '`') {
+      i++;
+      while (i < src.length && src[i] !== '`') {
+        if (src[i] === '\\') i++;
+        else if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      out += ' ';
+      regexAllowed = false;
+      pendingFor = false;
+    } else if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[A-Za-z0-9_$]/.test(src[end])) end++;
+      const word = src.slice(i, end);
+      out += word;
+      if (word === 'for') pendingFor = true;
+      else if (word !== 'await') pendingFor = false;
+      regexAllowed = word === 'of' ? forParenDepth > 0 : REGEX_KEYWORDS.has(word);
+      i = end - 1;
+    } else if (/[0-9]/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[0-9A-Za-z_.]/.test(src[end])) end++;
+      out += src.slice(i, end);
+      regexAllowed = false;
+      pendingFor = false;
+      i = end - 1;
+    } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      out += ch + next;
+      regexAllowed = false;
+      pendingFor = false;
+      i++;
+    } else {
+      out += ch;
+      if (!/\s/.test(ch)) {
+        if (ch === '(') {
+          if (pendingFor) {
+            forParenDepth = 1;
+            pendingFor = false;
+          } else if (forParenDepth > 0) {
+            forParenDepth++;
+          }
+        } else {
+          pendingFor = false;
+          if (ch === ')' && forParenDepth > 0) forParenDepth--;
+        }
+        regexAllowed = ch !== ')' && ch !== ']' && REGEX_BEFORE_PUNCT.has(ch);
+      }
+    }
+  }
+  return out;
+}
+
+// Static, like every other doctor check: a default export is text, not an
+// import. A module with only named exports is a helper the loader skips.
+async function checkRouteExports(projectDir, marker) {
+  if (!hasRouteLoader(marker)) return { name: 'route-exports', status: 'pass', detail: 'no route loader in this template' };
+  const routesDir = join(projectDir, 'routes');
+  let files = [];
+  try {
+    files = (await readdir(routesDir)).filter((f) => f.endsWith('.mjs')).sort();
+  } catch {
+    files = [];
+  }
+  if (!files.length) return { name: 'route-exports', status: 'pass', detail: 'no route files' };
+  const missing = [];
+  for (const file of files) {
+    let text = '';
+    try {
+      text = await readFile(join(routesDir, file), 'utf8');
+    } catch {
+      missing.push(file);
+      continue;
+    }
+    const stripped = stripJsCommentsAndStrings(text);
+    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped);
+    if (!hasDefault) missing.push(file);
+  }
+  if (!missing.length) {
+    return { name: 'route-exports', status: 'pass', detail: 'every route file has a default export' };
+  }
+  const notes = ['a module with only named exports is a helper the loader skips'];
+  if (missing.length === 1) {
+    return { name: 'route-exports', status: 'warn', detail: `routes/${missing[0]} has no default export`, notes };
+  }
+  return {
+    name: 'route-exports',
+    status: 'warn',
+    detail: `${missing.length} route files have no default export (${missing.join(', ')})`,
+    notes,
+  };
+}
+
 async function runChecks(projectDir, asJson, mode = 'check') {
   const marker = await readMarker(projectDir); // null for foreign projects (verify mode)
   const steps = [];
-  const syntax = await stepSyntax(projectDir);
+  const syntax = await stepSyntax(projectDir, marker);
   steps.push(syntax);
   const tests = await stepTests(projectDir, syntax.status === 'pass');
   steps.push(tests);
@@ -648,7 +940,9 @@ async function runChecks(projectDir, asJson, mode = 'check') {
 
   // An empty directory is not a project: judge mode must not hand out a
   // green verdict for a dir with nothing to check (no sources, no tests).
-  if (!marker && tests.status === 'skip' && steps[0].files === 0) {
+  // Require syntax to have passed: an unreadable root also reports 0 files,
+  // and must not be misdiagnosed as an empty directory.
+  if (!marker && tests.status === 'skip' && steps[0].status === 'pass' && steps[0].files === 0) {
     steps.push({ name: 'project', status: 'fail', detail: 'no Node project found (no sources parsed, no test files)' });
   }
 
@@ -679,27 +973,194 @@ async function runChecks(projectDir, asJson, mode = 'check') {
     }
   }
   process.exitCode = failed.length ? 1 : 0;
-  // A foreign server.mjs can leave handles the engine holds no reference to
-  // (listening at import time — the spec-4/7 benchmark controls hung verify
-  // forever after printing). Only the flagged paths exit explicitly, AFTER
-  // stdout flushed — an unconditional exit is not an option: it races the
-  // libuv handle wind-down right after app.close() and aborts with a
-  // UV_HANDLE_CLOSING assertion on Windows (empirically: every scaffold
-  // check failed that way).
-  if (steps.some((s) => s.unreachableHandles)) {
+  // Boot imports the project IN THIS PROCESS and its handles are not ours to
+  // close: a server that listens at import time, or one whose close() leaves a
+  // timer or socket behind, keeps the loop alive after the verdict and the run
+  // never returns (the spec-4/7 benchmark controls hung verify forever after
+  // printing). Give libuv a moment to wind down on its own — an exit right after
+  // app.close() races the handle close and aborts with a UV_HANDLE_CLOSING
+  // assertion on Windows (empirically: every scaffold check failed that way) —
+  // then exit if anything still holds the loop. unref(): when nothing else is
+  // alive the process leaves on its own and the watchdog never fires, so a
+  // clean check pays nothing.
+  const watchdog = setTimeout(() => {
     if (process.stdout.writableLength) process.stdout.once('drain', () => process.exit(process.exitCode));
     else process.exit(process.exitCode);
-  }
+  }, 1_500);
+  watchdog.unref();
 }
 
-async function stepSyntax(projectDir) {
-  const serverFiles = await collectServerFiles(projectDir);
-  const frontendFiles = await collectFrontendFiles(projectDir);
+// The route contract (AGENTS.md rule 5): an object with a `path` string and
+// a `methods` object of handler functions. Returns why a route cannot be
+// served, or null when it can. Same text as the server templates — a
+// project's server.mjs is user code, so the engine cannot import it.
+function routeDefect(route) {
+  if (!route || typeof route !== 'object' || Array.isArray(route)) return 'route is not an object';
+  if (typeof route.path !== 'string') return 'route object has no path string';
+  if (!route.methods || typeof route.methods !== 'object' || Array.isArray(route.methods)) return 'methods is not an object';
+  for (const [method, handler] of Object.entries(route.methods)) {
+    if (typeof handler !== 'function') return `${method} handler is not a function`;
+  }
+  return null;
+}
+
+// Evaluate routes/*.mjs in a short-lived child process so check can kill a
+// route that blocks synchronously at import, route stdout never touches
+// check --json (even on timeout or callback-based writes), and the parent's
+// module cache stays clean. Files that already failed node --check are skipped.
+async function routeContractCheck(projectDir, parseFailed) {
+  let names;
+  try {
+    names = (await readdir(join(projectDir, 'routes'))).filter((f) => f.endsWith('.mjs')).sort();
+  } catch {
+    return { notes: [], files: [] };
+  }
+  names = names.filter((f) => !parseFailed.has(f));
+  if (!names.length) return { notes: [], files: [] };
+
+  const marker = `__I2P_ROUTES_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+  const script = `
+import { writeSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const marker = ${JSON.stringify(marker)};
+const names = ${JSON.stringify(names)};
+${routeDefect.toString()}
+const record = (fs, note) => {
+  writeSync(2, '\\n' + marker + ':FINDING:' + JSON.stringify({ files: fs.map((f) => 'routes/' + f), note }) + '\\n');
+};
+const seen = new Map();
+for (const file of names) {
+  writeSync(2, '\\n' + marker + ':START:' + JSON.stringify(file) + '\\n');
+  let mod;
+  try {
+    mod = await import(pathToFileURL(join(process.cwd(), 'routes', file)).href);
+  } catch (err) {
+    record([file], 'routes/' + file + ': import failed: ' + String(err?.message ?? err));
+    continue;
+  }
+  if (!Object.hasOwn(mod, 'default')) continue;
+  const defs = mod.default;
+  for (const route of Array.isArray(defs) ? defs : [defs]) {
+    try {
+      const defect = routeDefect(route);
+      if (defect) {
+        record([file], 'routes/' + file + ': skipped — ' + defect);
+        continue;
+      }
+      // matchRoute reads every ":name" segment as one wildcard, so two paths
+      // that differ only in a parameter's name answer the same requests.
+      const parts = route.path.split('/').filter(Boolean);
+      const key = parts.map((part) => (part.startsWith(':') ? ':' : part)).join('/');
+      const prior = seen.get(key);
+      if (prior) {
+        if (parts.join('/') === prior.parts) {
+          record(
+            [prior.file, file],
+            prior.file === file
+              ? 'routes/' + file + ' declares "' + prior.path + '" twice'
+              : 'routes/' + prior.file + ' and routes/' + file + ' both declare "' + prior.path + '"',
+          );
+        } else {
+          record(
+            [file, prior.file],
+            'routes/' + file + ' is shadowed by routes/' + prior.file + ': "' + route.path + '" matches the same requests as "' + prior.path + '"',
+          );
+        }
+        continue;
+      }
+      seen.set(key, { file, path: route.path, parts: parts.join('/') });
+    } catch (err) {
+      record([file], 'routes/' + file + ': skipped — ' + String(err?.message ?? err));
+    }
+  }
+}
+writeSync(2, '\\n' + marker + ':DONE\\n');
+process.exit(0);
+`;
+
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 15_000,
+    killSignal: 'SIGKILL',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const childStdout = res.stdout ?? '';
+  const rawStderr = (res.stderr ?? '').replaceAll('\r\n', '\n');
+  let done = false;
+  let lastStarted = null;
+  const notes = [];
+  const files = [];
+  const seenFiles = new Set();
+  const addFile = (label) => {
+    if (!seenFiles.has(label)) {
+      seenFiles.add(label);
+      files.push(label);
+    }
+  };
+  const forwarded = [];
+  for (const line of rawStderr.split('\n')) {
+    if (line.startsWith(`${marker}:START:`)) {
+      try { lastStarted = JSON.parse(line.slice(marker.length + 7)); } catch {}
+    } else if (line.startsWith(`${marker}:FINDING:`)) {
+      try {
+        const f = JSON.parse(line.slice(marker.length + 9));
+        for (const label of f.files ?? []) addFile(label);
+        if (f.note) notes.push(f.note);
+      } catch {}
+    } else if (line === `${marker}:DONE`) {
+      done = true;
+    } else {
+      forwarded.push(line);
+    }
+  }
+  if (childStdout) process.stderr.write(childStdout);
+  const cleanStderr = forwarded.join('\n').trim();
+  if (cleanStderr) process.stderr.write(`${cleanStderr}\n`);
+
+  if (done) return { notes, files };
+  const active = lastStarted ? `routes/${lastStarted}` : 'routes/*.mjs';
+  addFile(active);
+  // Keep the terminal timeout/crash reason inside stepSyntax's 3-note cap even
+  // when 3+ earlier routes already emitted findings.
+  if (notes.length >= 3) notes.splice(2);
+  if (res.error?.code === 'ETIMEDOUT') {
+    notes.push(`${active}: import timed out (combined route imports exceeded 15s)`);
+    return { notes, files };
+  }
+  const reason = res.error ? String(res.error.message ?? res.error) : `exited with status ${res.status ?? res.signal ?? 'unknown'}`;
+  notes.push(`${active}: import failed: ${reason}`);
+  return { notes, files };
+}
+
+async function stepSyntax(projectDir, marker) {
+  // A directory that cannot be read (permissions) is skipped and counted —
+  // it must not abort the verdict with a raw EPERM. The project root is the
+  // exception: walking nothing and reporting PASS would certify a project we
+  // could not see. That failure is not part of the skipped-directory count.
+  let unreadable = 0;
+  const skipped = () => { unreadable += 1; };
+  let rootError = null;
+  const serverFiles = await collectServerFiles(projectDir, skipped, (err) => { rootError = err; });
+  if (rootError) {
+    return {
+      name: 'syntax',
+      status: 'fail',
+      detail: `project root is unreadable (${rootError.code ?? rootError}) — no files parsed`,
+      files: 0,
+    };
+  }
+  const frontendFiles = await collectFrontendFiles(projectDir, skipped);
   const failures = [];
+  const routeParseFailed = new Set();
   for (const file of serverFiles) {
     const res = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' });
     if (res.status !== 0) {
       failures.push(firstMeaningfulLine(res.stderr || res.stdout));
+      const rel = relative(projectDir, file).split(sep).join('/');
+      const base = /^routes\/([^/]+\.mjs)$/.exec(rel);
+      if (base) routeParseFailed.add(base[1]);
     }
   }
   for (const file of frontendFiles) {
@@ -718,9 +1179,33 @@ async function stepSyntax(projectDir) {
   } else {
     detail = `${serverFiles.length} files parse clean`;
   }
-  return failures.length
-    ? { name: 'syntax', status: 'fail', detail, notes: failures.slice(0, 3), files: total }
-    : { name: 'syntax', status: 'pass', detail, files: total };
+  if (unreadable) detail += `, ${unreadable} unreadable director${unreadable === 1 ? 'y' : 'ies'} skipped`;
+  // Only a project whose server loads routes/*.mjs is judged against the
+  // route contract: a foreign project (no marker) keeps today's syntax step,
+  // and so does a template without that loader (cli, worker, library), where
+  // a routes/ folder is the project's own.
+  const contract = hasRouteLoader(marker) ? await routeContractCheck(projectDir, routeParseFailed) : { notes: [], files: [] };
+  if (!contract.notes.length) {
+    return failures.length
+      ? { name: 'syntax', status: 'fail', detail, notes: failures.slice(0, 3), files: total }
+      : { name: 'syntax', status: 'pass', detail, files: total };
+  }
+  if (!failures.length) {
+    return {
+      name: 'syntax',
+      status: 'fail',
+      detail: `route contract: ${contract.files.join(', ')}`,
+      notes: contract.notes.slice(0, 3),
+      files: total,
+    };
+  }
+  return {
+    name: 'syntax',
+    status: 'fail',
+    detail,
+    notes: [...failures, ...contract.notes].slice(0, 3),
+    files: total,
+  };
 }
 
 // Browser JS can't take the plain `node --check <file>` path: an .js file
@@ -778,6 +1263,47 @@ async function discoverTestFiles(projectDir) {
 
 const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 
+const MAX_TEST_TIMEOUT_MS = 2_147_483_647; // Node --test-timeout 32-bit signed int ceiling
+
+// The test budget handed to the runner's --test-timeout: of one test on Node
+// 24+, of one test FILE on Node 20.11–20.x and 21.2–23; on older Nodes without
+// --test-timeout (Node < 20.11, 21.0–21.1) it falls back to bare --test, so the
+// knob scales only the whole-run spawn budget. Unset keeps 15000. Judge mode
+// (`verify`) meets slower suites with this knob.
+function testTimeoutMs() {
+  const raw = process.env.I2P_TEST_TIMEOUT_MS;
+  if (raw === undefined) return 15_000;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || n < 100 || n > MAX_TEST_TIMEOUT_MS) {
+    die(`I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100 (max ${MAX_TEST_TIMEOUT_MS})`);
+  }
+  return n;
+}
+
+// Lenient twin of testTimeoutMs() for lock lifetimes and doctor: never dies on
+// an invalid env value (stepTests owns that rejection).
+function intendedTimeoutMs() {
+  const raw = process.env.I2P_TEST_TIMEOUT_MS;
+  const n = Number(raw);
+  if (raw === undefined || !/^\d+$/.test(raw) || n < 100 || n > MAX_TEST_TIMEOUT_MS) return 15_000;
+  return n;
+}
+
+// Spawn budget around the whole suite. t = test budget, n = test files.
+//   cap      = min(1_800_000, max(300_000, 20 * t))   30 min ceiling; 20*t lets a
+//                                                     raised budget finish a slow suite
+//   budgetMs = min(cap, max(10_000, max(6 * t, 2 * t * n)))
+// The 10s floor stays above node's own start-up. At the default t of 15s this
+// is exactly today's min(300s, max(90s, 30s * n)).
+function spawnBudgetCap(perTestMs) {
+  return Math.min(1_800_000, Math.max(300_000, 20 * perTestMs));
+}
+
+function spawnBudgetMs(perTestMs, fileCount) {
+  const cap = spawnBudgetCap(perTestMs);
+  return Math.min(cap, Math.max(10_000, Math.max(6 * perTestMs, 2 * perTestMs * fileCount)));
+}
+
 async function stepTests(projectDir, syntaxPassed) {
   if (!syntaxPassed) return { name: 'tests', status: 'skip', detail: 'skipped (syntax failed)', cause: 'syntax' };
   const testFiles = (await discoverTestFiles(projectDir)).map((f) => relative(projectDir, f));
@@ -799,12 +1325,12 @@ async function stepTests(projectDir, syntaxPassed) {
   // option"). Pass dash-led paths absolute — a ./ prefix is not enough: the
   // runner normalizes it away before re-spawning the file.
   const fileArgs = testFiles.map((f) => (f.startsWith('-') ? join(projectDir, f) : f.split(sep).join('/')));
+  const perTestMs = testTimeoutMs();
   // Serial execution trades wall-clock for determinism — scale the spawn
-  // budget with the file count so slow-but-passing suites aren't killed
-  // (90s floor, 30s per file, 5-minute ceiling).
+  // budget with the file count so slow-but-passing suites aren't killed.
   const spawnOpts = {
     encoding: 'utf8',
-    timeout: Math.min(300_000, Math.max(90_000, 30_000 * testFiles.length)),
+    timeout: spawnBudgetMs(perTestMs, testFiles.length),
     cwd: projectDir,
     // Chatty-but-passing suites are normal (request logs, debug prints): at
     // the old 16 MiB a 20 MiB log was killed mid-run and judged "? failed of ?".
@@ -822,22 +1348,29 @@ async function stepTests(projectDir, syntaxPassed) {
   // pre-change behavior (races possible, generated tests still self-relative).
   let res = spawnSync(
     process.execPath,
-    ['--test', '--test-reporter=tap', '--test-timeout=15000', '--test-concurrency=1', ...fileArgs],
+    ['--test', '--test-reporter=tap', `--test-timeout=${perTestMs}`, '--test-concurrency=1', ...fileArgs],
     spawnOpts,
   );
   let out = capture(res);
-  // Node < 20 rejects the newer runner flags as bad options — retry bare
-  // (--test): the default non-TTY reporter there is already TAP.
-  if (/bad option|unknown option|unknown switch/i.test(out)) {
+  // Node < 18.19/20.11 rejects the newer runner flags and prints
+  // `<path to node>: bad option: --test-timeout=…` (argv[0] — NOT `node:`) with a
+  // non-zero exit. Only THAT is the fallback signal — retry bare (--test); the
+  // default non-TTY reporter there is already TAP. Matching the words anywhere in
+  // the output re-ran passing suites whose tests merely printed "unknown option",
+  // unserialized, and judged them on that second run.
+  if (res.status !== 0 && /: bad option: --test-(?:timeout|concurrency)\b/.test(res.stderr ?? '')) {
+    if (process.env.I2P_TEST_TIMEOUT_MS !== undefined) {
+      FAIL(`idea2prototype: this Node's test runner has no --test-timeout — I2P_TEST_TIMEOUT_MS sets only the whole-run budget (${Math.round(spawnOpts.timeout / 1000)}s)`);
+    }
     res = spawnSync(process.execPath, ['--test', ...fileArgs], spawnOpts);
     out = capture(res);
   }
-  // A hung test run surfaces two ways, by Node version. 22's runner enforces
-  // --test-timeout at the FILE level: a top-level infinite loop is killed by
-  // the runner itself (~15s, "testTimeoutFailure" + "# cancelled 1", clean
-  // exit). 24's runner never fires there, so the spawn budget is the only
-  // bound (ETIMEDOUT, no summary). Both must read as a timeout verdict —
-  // never "? failed of ?" or spawn plumbing.
+  // A run that never finishes is ended by one of two bounds. Node 22's runner
+  // enforces --test-timeout at the FILE level (a top-level infinite loop is
+  // killed by the runner itself, ~15s, "testTimeoutFailure" + "# cancelled 1",
+  // clean exit); Node 24's times out the single test and stays alive, so the
+  // spawn budget is what ends the run (ETIMEDOUT, no summary). Either way the
+  // verdict says what the TAP reported — never "? failed of ?" or spawn plumbing.
   if (res.error?.code === 'ENOBUFS') {
     return {
       name: 'tests',
@@ -846,15 +1379,94 @@ async function stepTests(projectDir, syntaxPassed) {
       notes: ['quiet the logging in the tests (console.log in a hot loop?) and re-run'],
     };
   }
-  const fileTimeoutMs = /test timed out after (\d+)ms/.exec(out)?.[1];
-  if (res.error?.code === 'ETIMEDOUT' || fileTimeoutMs !== undefined) {
+  // Top-level `ok N - <file>` / `not ok N - <file>` lines can represent a whole
+  // file (e.g. a file-level timeout on Node 20.11–23, or a top-level crash).
+  // Match each discovered test file's exact relative or absolute path — never a
+  // bare suffix, which collides `ba.test.mjs` with `a.test.mjs` and treats a
+  // test titled "renders a.test.mjs" as a file result. The TAP reporter doubles
+  // backslashes in absolute Windows paths (`D:\\tmp\\…\\-x.test.mjs`), so fold
+  // those before lookup.
+  const slash = (text) => text.trim().replaceAll('\\\\', '\\').replaceAll('\\', '/');
+  const normPath = (text) => (process.platform === 'win32' ? slash(text).toLowerCase() : slash(text));
+  const fileIndexByPath = new Map();
+  let realProjectDir = projectDir;
+  try { realProjectDir = realpathSync(projectDir); } catch {}
+  for (let i = 0; i < testFiles.length; i++) {
+    for (const candidate of [
+      fileArgs[i],
+      testFiles[i],
+      resolve(projectDir, testFiles[i]),
+      resolve(realProjectDir, testFiles[i]),
+    ]) {
+      fileIndexByPath.set(normPath(candidate), i);
+    }
+  }
+  const fileIndexOf = (name) => fileIndexByPath.get(normPath(name)) ?? -1; // -1: a test
+  const countTap = (re) => [...out.matchAll(re)].filter((m) => fileIndexOf(m[1]) === -1).length;
+  // A `not ok` entry with the indented YAML block the TAP reporter prints
+  // under it. The block says why: the test's own error, or the runner.
+  const failuresTap = () => [...out.matchAll(/^not ok \d+ - (.+)\n((?: {2}[^\n]*\n)*)/gm)];
+  const runnerDidIt = (block) => /^ {2}failureType: '(?:testTimeoutFailure|cancelledByParent)'$/m.test(block);
+  const passed = countTap(/^ok \d+ - (.+)$/gm);
+  const failed = countTap(/^not ok \d+ - (.+)$/gm);
+  // Real failures include both test failures AND top-level file crashes
+  // (`failureType: 'testCodeFailure'` on the file itself) — only entries the
+  // runner itself timed out or cancelled are excluded.
+  const failedForReal = failuresTap().filter(([, , block]) => !runnerDidIt(block)).length;
+  // The runner reports its own --test-timeout on the TEST (Node 24 and newer)
+  // or on the whole FILE (Node 20.11–22: `not ok N - <file>`, even when
+  // every test in it had passed — there the budget bounds all of a file's
+  // tests together). Either way that is a bound that fired, not a verdict on
+  // what is wrong: what the tests reported decides.
+  const timedOutFiles = [
+    ...new Set(failuresTap().filter(([, name, block]) => fileIndexOf(name) !== -1 && /^ {2}failureType: 'testTimeoutFailure'$/m.test(block)).map(([, name]) => fileIndexOf(name))),
+  ];
+  const timedOutNames = timedOutFiles.map((i) => testFiles[i].split(sep).join('/'));
+  const runnerTimedOut = /test timed out after (\d+)ms/.exec(out)?.[1];
+  const spawnCut = res.error?.code === 'ETIMEDOUT';
+  const cut = spawnCut || timedOutFiles.length > 0;
+  // Every reported test passed and a bound still had to end the run. Two
+  // causes look the same from here, so name both: a leaked handle (timer,
+  // socket, or server) keeps the process open after the last passing test, or
+  // the suite was slower than the bound that fired.
+  if (cut && passed > 0 && failed === 0 && failedForReal === 0) {
+    const count = `${passed} test${passed === 1 ? '' : 's'} passed, but`;
+    const more = timedOutFiles.length > 3 ? ` (+${timedOutFiles.length - 3} more)` : '';
+    const [detail, notes] = spawnCut
+      ? [
+        `${count} the run never finished — a leaked handle or a suite slower than the spawn budget`,
+        [
+          'a leaked handle (timer, socket, or server) keeps the process open after the last passing test, or the suite ran out of spawn budget',
+          'the test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
+        ],
+      ]
+      : [
+        `${count} ${timedOutNames.slice(0, 3).join(', ')}${more} never finished — a leaked handle, a test that never settles, or a file that needs more than the budget`,
+        [
+          'on this Node version the runner applies the budget to the whole test FILE (all of its tests together), not to one test — Node 24 and newer apply it to each test',
+          'the budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100): raise it if the file is merely long, otherwise find the handle, or the test that never settles, that keeps it open',
+        ],
+      ];
+    return { name: 'tests', status: 'fail', detail, notes };
+  }
+  // A failing test (or a file that crashed at top level) is the news even when
+  // a bound then ended the run: a test that throws before closing its server or
+  // timer leaves a failure AND an open handle behind. Only a run with nothing
+  // else to report gets the bare timeout verdict — a test or file the runner
+  // itself timed out or cancelled is not news, it is the timeout.
+  if (failedForReal === 0 && (spawnCut || runnerTimedOut !== undefined)) {
     return {
       name: 'tests',
       status: 'fail',
-      detail: res.error?.code === 'ETIMEDOUT'
+      detail: spawnCut
         ? `tests timed out after ${Math.round(spawnOpts.timeout / 1000)}s — no summary produced`
-        : `tests timed out — the runner's own timeout killed the blocked test (after ${fileTimeoutMs}ms)`,
-      notes: ['a test file blocked past every bound — infinite loop, hung worker, or slower than the per-test budget?'],
+        : `tests timed out — the runner's own timeout killed the blocked test (after ${runnerTimedOut}ms)`,
+      notes: [
+        'a test file blocked past every bound — infinite loop, hung worker, or slower than the budget?',
+        ...(spawnCut || timedOutFiles.length === 0
+          ? []
+          : ['on this Node version the runner applies the budget to the whole test FILE, not to one test — it is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100)']),
+      ],
     };
   }
   const counts = {};
@@ -865,15 +1477,24 @@ async function stepTests(projectDir, syntaxPassed) {
     const fileWord = testFiles.length === 1 ? 'file' : 'files';
     return { name: 'tests', status: 'pass', detail: `${ran} tests passed (${testFiles.length} ${fileWord})` };
   }
-  const notes = [...out.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1]).slice(0, 3);
+  // A file the runner timed out is a bound, not a failing test.
+  const notes = failuresTap()
+    .filter(([, name, block]) => !(timedOutFiles.includes(fileIndexOf(name)) && runnerDidIt(block)))
+    .map(([, name]) => name)
+    .slice(0, cut ? 2 : 3);
   const runnerError = /^# (Error:.*)$/m.exec(out)?.[1];
   if (runnerError) notes.unshift(runnerError);
+  if (cut) notes.push('after that the run never finished: a handle (server, timer, socket) that a failing test left open keeps the process alive');
   if (!notes.length && res.error) notes.push(String(res.error.message ?? res.error));
   if (!notes.length) notes.push(firstMeaningfulLine(out));
+  // A run cut short prints no summary: count what the TAP reported before it.
+  const realFailTotal = Math.max(failed, failedForReal);
+  const failCount = counts.fail ?? (realFailTotal || '?');
+  const ran = counts.tests ?? (passed + realFailTotal || '?');
   return {
     name: 'tests',
     status: 'fail',
-    detail: `${counts.fail ?? '?'} failed of ${counts.tests ?? '?'}`,
+    detail: `${failCount} failed of ${ran}`,
     notes,
   };
 }
@@ -893,11 +1514,29 @@ async function stepBoot(projectDir, testsStep, marker) {
   // boots a different app than `verify` from inside it.
   const previousCwd = process.cwd();
   process.chdir(projectDir);
+  // Keep project import/boot output off stdout so `check --json` stays valid
+  // JSON, forwarding callbacks and backpressure `drain` from stderr to stdout.
+  const origStdoutWrite = process.stdout.write;
+  let waitingDrain = false;
+  const onStderrDrain = () => {
+    waitingDrain = false;
+    process.stdout.emit('drain');
+  };
+  process.stdout.write = (chunk, ...rest) => {
+    const ready = process.stderr.write(chunk, ...rest);
+    if (!ready && !waitingDrain) {
+      waitingDrain = true;
+      process.stderr.once('drain', onStderrDrain);
+    }
+    return ready;
+  };
   try {
     // Library projects have no server to probe — boot = import the public API.
     if (marker?.template === 'library') return await bootLibrary(projectDir);
     return await bootServer(projectDir, marker);
   } finally {
+    process.stderr.off('drain', onStderrDrain);
+    process.stdout.write = origStdoutWrite;
     process.chdir(previousCwd);
   }
 }
@@ -924,25 +1563,21 @@ async function bootServer(projectDir, marker) {
 
   const started = Date.now();
   let app; // closed below once started — a leaked listener hangs the process forever
-  // The import ran but no closable app handle came back: the module may hold
-  // its own listeners (foreign entry points often listen at import time).
-  // Mark the step so runChecks exits explicitly after printing the verdict —
-  // those handles are unreachable from here and would hang the process.
-  const leakedImport = { unreachableHandles: true };
   let result;
   try {
     const mod = await withTimeout(import(pathToFileURL(serverPath).href), 15_000, 'server import');
     if (typeof mod.start !== 'function') {
-      return { name: 'boot', status: 'skip', detail: 'server.mjs does not export start()', ...leakedImport };
+      return { name: 'boot', status: 'skip', detail: 'server.mjs does not export start()' };
     }
     app = await withTimeout(mod.start(0), 10_000, 'server start');
     result = await probeServer(app, marker, started);
   } catch (err) {
     result = { name: 'boot', status: 'fail', detail: String(err?.message ?? err) };
   }
-  // Not a finally: a close() that throws or never settles must not replace
-  // the verdict (foreign handles are untrusted) — it only flags the exit.
-  if (!(await closeApp(app))) Object.assign(result, leakedImport);
+  // Not a finally: a close() that throws or never settles must not replace the
+  // verdict (foreign handles are untrusted) — whatever it leaves open is the
+  // watchdog's business in runChecks.
+  await closeApp(app);
   return result;
 }
 
@@ -1139,15 +1774,22 @@ function parseFlags(args, valueFlags, booleanFlags = []) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg.startsWith('--')) {
-      const key = arg.slice(2);
+      // `--flag=value` is the same flag as `--flag value`, split on the first `=`.
+      // Every error names `--<key>`, never the raw token. A positional that
+      // contains `=` and does not start with `--` is left untouched below.
+      const eq = arg.indexOf('=');
+      const hasEq = eq !== -1;
+      const key = hasEq ? arg.slice(2, eq) : arg.slice(2);
+      const flag = `--${key}`;
       if (valueFlags.includes(key)) {
-        const val = args[++i];
-        if (val === undefined || val === '' || val.startsWith('-')) die(`flag "${arg}" needs a value (allowed: ${allowed})`);
+        const val = hasEq ? arg.slice(eq + 1) : args[++i];
+        if (val === undefined || val === '' || val.startsWith('-')) die(`flag "${flag}" needs a value (allowed: ${allowed})`);
         out[key] = val;
       } else if (booleanFlags.includes(key)) {
+        if (hasEq) die(`flag "${flag}" takes no value (allowed: ${allowed})`);
         out[key] = true;
       } else {
-        die(`unknown flag "${arg}" (allowed: ${allowed})`);
+        die(`unknown flag "${flag}" (allowed: ${allowed})`);
       }
     } else {
       out._.push(arg);
@@ -1204,6 +1846,7 @@ async function loadMarker(projectDir = process.cwd()) {
 async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}) {
   const lockPath = projectLockPath(projectDir);
   const deadline = Date.now() + waitMs;
+  const ownMaxAgeMs = lockMaxAgeMs();
   let announced = false;
   let transient = 0;
   for (;;) {
@@ -1235,14 +1878,15 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
       if (err?.code !== 'ENOENT') unreadable = true;
       return null;
     };
-    const before = await stat(lockPath).catch(gone);
+    const before = await stat(lockPath, { bigint: true }).catch(gone);
     const seen = await readFile(lockPath, 'utf8').catch(gone);
     if ((!before || seen === null) && !unreadable) continue;
     const holder = Number(seen);
-    const age = before ? Date.now() - before.mtimeMs : 0;
+    const maxAgeMs = (await readLockMaxAgeMs(lockPath, before, holder)) ?? ownMaxAgeMs;
+    const age = before ? Date.now() - Number(before.mtimeMs) : 0;
     // An empty file is a holder between create and write — stale only if old.
-    // Past LOCK_MAX_AGE_MS any lock is stale: a recycled pid can look alive.
-    const stale = !unreadable && (age > LOCK_MAX_AGE_MS || (holder > 0 ? !pidAlive(holder) : age > 10_000));
+    // Past maxAgeMs any lock is stale: a recycled pid can look alive.
+    const stale = !unreadable && (age > maxAgeMs || (holder > 0 ? !pidAlive(holder) : age > 10_000));
     if (stale) {
       // Takeover is serialized by an exclusive claim: without it, two waiters
       // that both judged the same lock stale could each delete it — the second
@@ -1262,9 +1906,15 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
       try {
         // Same file (inode + mtime), not just same content: a holder that was
         // just created is empty too, and must not be mistaken for the stale one.
-        const now = await stat(lockPath).catch(() => null);
-        const same = now && now.ino === before.ino && now.mtimeMs === before.mtimeMs;
-        if (same && (await readFile(lockPath, 'utf8').catch(() => null)) === seen) await rm(lockPath, { force: true });
+        const now = await stat(lockPath, { bigint: true }).catch(() => null);
+        const same = now && now.ino === before.ino && now.mtimeNs === before.mtimeNs;
+        if (same && (await readFile(lockPath, 'utf8').catch(() => null)) === seen) {
+          const mst = await lstat(`${lockPath}.meta`, { bigint: true }).catch(() => null);
+          if (mst?.isFile() && mst.uid === before.uid) {
+            await unlink(`${lockPath}.meta`).catch(() => {});
+          }
+          await rm(lockPath, { force: true });
+        }
       } finally {
         await rm(claim, { force: true });
       }
@@ -1280,13 +1930,20 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
     await new Promise((r) => setTimeout(r, 100));
   }
   // die() exits without unwinding finally blocks — the exit hook covers it.
+  let ownMeta = false;
   const release = () => {
+    if (ownMeta) {
+      try {
+        unlinkSync(`${lockPath}.meta`);
+      } catch {}
+    }
     try {
       unlinkSync(lockPath);
     } catch {}
   };
   process.once('exit', release);
   try {
+    ownMeta = await writeLockMeta(lockPath, ownMaxAgeMs);
     return await fn();
   } finally {
     process.off('exit', release);
@@ -1331,18 +1988,33 @@ function placeholderPattern(mapping) {
 // Dot-dirs (.next, .cache, .turbo, ...) are tool output, not project source —
 // test discovery already skips them; judging them failed real projects on
 // hundreds of generated files and spawned one `node --check` per file.
-async function collectJsFiles(root, { skip, keep }) {
+async function collectJsFiles(root, { skip, keep, onSkip, onRootError }) {
   const out = [];
-  async function walk(dir) {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
+  async function walk(dir, isWalkRoot) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      // The project root is the syntax step's problem (it fails the step).
+      // Every other unreadable directory — permissions, or it vanished — is
+      // skipped and counted. One bad directory must not abort the verdict
+      // with a raw EPERM.
+      if (isWalkRoot && onRootError) {
+        onRootError(err);
+        return;
+      }
+      onSkip?.();
+      return;
+    }
+    for (const entry of entries) {
       if (skip.has(entry.name)) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!entry.name.startsWith('.')) await walk(full);
+        if (!entry.name.startsWith('.')) await walk(full, false);
       } else if (keep(entry.name)) out.push(full);
     }
   }
-  await walk(root);
+  await walk(root, true);
   return out;
 }
 
@@ -1350,16 +2022,24 @@ async function collectJsFiles(root, { skip, keep }) {
 // excluded here on purpose: browser ESM in .js must not have to parse as
 // CommonJS — those files get the dual-parse treatment in stepSyntax (#17).
 const SERVER_SKIP = new Set(['node_modules', '.git', 'public', 'data', 'dist', 'coverage', 'uploads']);
-const collectServerFiles = (root) =>
-  collectJsFiles(root, { skip: SERVER_SKIP, keep: (name) => /\.(mjs|js)$/.test(name) });
+const collectServerFiles = (root, onSkip, onRootError) =>
+  collectJsFiles(root, { skip: SERVER_SKIP, keep: (name) => /\.(mjs|js)$/.test(name), onSkip, onRootError });
 
 // public/ is browser territory: .js only, dual-parsed (ESM, then classic).
 const FRONTEND_SKIP = new Set(['node_modules', '.git']);
-const collectFrontendFiles = async (projectDir) => {
+const collectFrontendFiles = async (projectDir, onSkip) => {
   const publicDir = join(projectDir, 'public');
-  return existsSync(publicDir)
-    ? collectJsFiles(publicDir, { skip: FRONTEND_SKIP, keep: (name) => name.endsWith('.js') })
-    : [];
+  try {
+    const info = await stat(publicDir);
+    if (!info.isDirectory()) return [];
+  } catch (err) {
+    // A missing public/ is "no frontend files", not an unreadable directory.
+    // Any other stat failure means it is there and we cannot read it.
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return [];
+    onSkip?.();
+    return [];
+  }
+  return collectJsFiles(publicDir, { skip: FRONTEND_SKIP, keep: (name) => name.endsWith('.js'), onSkip });
 };
 
 function readdirSyncSafe(dir) {
@@ -1384,8 +2064,13 @@ function die(message) {
 // ---------------------------------------------------------------------------
 const command = process.argv[2];
 const rest = process.argv.slice(3);
+// An exact `--help` / `-h` after the subcommand prints usage before parseFlags,
+// so a value like `--idea=--help` is not treated as a help request.
+const HELP_COMMANDS = new Set(['new', 'add', 'check', 'doctor', 'verify', 'map', 'list']);
 try {
-  switch (command) {
+  if (HELP_COMMANDS.has(command) && rest.some((arg) => arg === '--help' || arg === '-h')) {
+    help();
+  } else switch (command) {
     case 'new': await cmdNew(rest); break;
     case 'add': await cmdAdd(rest); break;
     case 'check': await cmdCheck(rest); break;

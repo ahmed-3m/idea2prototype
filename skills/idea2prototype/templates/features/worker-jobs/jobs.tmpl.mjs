@@ -94,8 +94,10 @@ const HANDLERS = {
   },
 };
 
+// defineProperty so a type named "__proto__" becomes an own data property
+// instead of mutating HANDLERS' prototype (which Object.hasOwn would miss).
 export function registerHandler(type, handler) {
-  HANDLERS[type] = handler;
+  Object.defineProperty(HANDLERS, type, { value: handler, writable: true, enumerable: true, configurable: true });
 }
 
 export async function enqueue(type, payload = {}) {
@@ -128,7 +130,9 @@ async function processNext() {
   const job = (await load()).find((j) => j.status === 'queued');
   if (!job) return false;
   job.attempts += 1;
-  const handler = HANDLERS[job.type];
+  // own property only: a job type named after an inherited member
+  // ("constructor", "toString", …) must read as unregistered, not as a handler
+  const handler = Object.hasOwn(HANDLERS, job.type) ? HANDLERS[job.type] : undefined;
   try {
     if (!handler) throw new Error(`no handler registered for "${job.type}"`);
     job.result = await handler({ payload: job.payload });

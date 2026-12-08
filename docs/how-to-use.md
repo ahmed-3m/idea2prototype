@@ -93,7 +93,7 @@ Idea2Prototype check — FAIL (0/3 passed)  [D:\...\recipe-box]
 exit_code=1
 ```
 
-Full reserved-resource list (engine script): `users, auth, jobs, uploads, events, sse, ping, ratelimit, cors, cors-ping, health`.
+Full reserved-resource list (engine script): `users, auth, jobs, uploads, events, sse, ping, ratelimit, cors, cors-ping, health, validation`.
 
 ## Command reference
 
@@ -105,11 +105,13 @@ features:  api-crud (web/api), auth-local (web/api), upload (web/api), rate-limi
 new <dir> [--template …] [--name] [--idea]   scaffold; refuses non-empty dirs
 add <feature> [options]                      no [dir] — run inside the project; only api-crud takes an option (--resource)
 check [dir] [--json]                         syntax+tests+boot; requires .idea2prototype.json (a scaffolded project)
-doctor [dir] [--json]                        read-only diagnostics: node, marker, engine drift, lock, quarantined stores, check-script pin, spec, routes-vs-manifestn, spec state
+doctor [dir] [--json]                        read-only diagnostics: node, marker, engine drift, lock, quarantined stores, check-script pin, .gitignore presence, spec, routes-vs-manifest, spec state, route-exports
 verify [dir] [--json]                        same verdict on ANY Node project (judge mode): no marker, boot ok = HTTP 200–399, an empty dir FAILs
 map [dir] [--json]                           compact repo map: paths + LOC + exports
 list [--json] / version                      what's available / engine version (`--json` emits `{ok, version, templates, features}`)
 ```
+
+Value flags accept both `--flag value` and `--flag=value`, and `--help` or `-h` after `new`, `add`, `check`, `doctor`, `verify`, `map` or `list` prints the usage.
 
 `check --json` shape (verified): `{"tool","version","scaffoldVersion","project","status","steps":[{"name","status","detail"}…]}`. A trailing `note  scaffolded by v..., engine v... — generated files may differ` is informational, never a failure.
 
@@ -121,10 +123,11 @@ list [--json] / version                      what's available / engine version (
 - **`data/<name>.json.corrupt-<ts>` appeared** → a store failed to parse on read; the original bytes are preserved in that file and the process started empty with a stderr note. Recovery is manual (inspect, fix, rename back) — the tool never auto-wipes.
 - **`command not found: i2p`** → not globally installed; use your row in the install→invocation table.
 - **Node too old** → engine needs >= 18.17 (package.json engines); the `skills` CLI additionally >= 22.20.
+- **Tests cut off too soon, or a slow suite in `verify`** → set `I2P_TEST_TIMEOUT_MS` to a whole number of milliseconds from 100 to 2147483647 (default 15000). It is the test budget for `check` and `verify` — of one test on Node 24+, of one test FILE on Node 20.11–20.x and 21.2–23 whose runner applies it to the whole file (on Node < 20.11 and 21.0–21.1 the runner lacks `--test-timeout`, so the knob sets only the whole-run spawn budget and prints a stderr warning when explicitly set) — and the spawn budget scales with it (10s floor, 30-minute ceiling). When the tests step is about to launch the runner, any other value stops the run: `I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100 (max 2147483647)`.
 
 ## Pins, upgrades, OS, network
 
-A scaffold's `npm run check` deliberately pins the engine that built it: checkout/plugin scaffolds pin the absolute engine path (`node "…idea2prototype.mjs" check`), published-install scaffolds pin `npx -y @ahmed-3m/idea2prototype@<version> check` (first run fetches; a cleared cache or new machine re-fetches the same version — README.md). Older scaffolds keep their built behavior; run a newer engine by hand and it only adds the drift note. Update the global CLI with `npm i -g @ahmed-3m/idea2prototype@latest`; plugin update/uninstall is your host's plugin management — no command for it is documented in this repo. OS: Windows/macOS/Linux — CI runs ubuntu+windows × Node 18/22/24 (README.md), and the engine suite and worked session ran green on Windows at capture time (the engine itself rejects Windows reserved device names and >200-char dir names on every OS, engine script).
+A scaffold's `npm run check` deliberately pins the engine that built it: checkout/plugin scaffolds pin the absolute engine path (`node "…idea2prototype.mjs" check`), published-install scaffolds pin `npx -y @ahmed-3m/idea2prototype@<version> check` (first run fetches; a cleared cache or new machine re-fetches the same version — README.md). Older scaffolds keep their built behavior; run a newer engine by hand and it only adds the drift note. Update the global CLI with `npm i -g @ahmed-3m/idea2prototype@latest`; plugin update/uninstall is your host's plugin management — no command for it is documented in this repo. OS: Windows/macOS/Linux — CI runs the engine suite on ubuntu/windows/macos × Node 18/22/24 and the stress job on ubuntu/windows (README.md), and the engine suite and worked session ran green on Windows at capture time (the engine itself rejects Windows reserved device names and >200-char dir names on every OS, engine script).
 
 ---
 

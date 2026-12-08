@@ -9,6 +9,19 @@ import { pathToFileURL } from 'node:url';
 const ROOT = process.cwd();
 const ROUTES_DIR = join(ROOT, 'routes');
 
+// The route contract (AGENTS.md rule 5): an object with a `path` string and
+// a `methods` object of handler functions. Returns why a route cannot be
+// served, or null when it can.
+function routeDefect(route) {
+  if (!route || typeof route !== 'object' || Array.isArray(route)) return 'route is not an object';
+  if (typeof route.path !== 'string') return 'route object has no path string';
+  if (!route.methods || typeof route.methods !== 'object' || Array.isArray(route.methods)) return 'methods is not an object';
+  for (const [method, handler] of Object.entries(route.methods)) {
+    if (typeof handler !== 'function') return `${method} handler is not a function`;
+  }
+  return null;
+}
+
 async function loadApiRoutes() {
   const routes = [];
   let files = [];
@@ -17,11 +30,33 @@ async function loadApiRoutes() {
   } catch {
     return routes;
   }
+  // matchRoute runs inside the request handler, so one bad object used to
+  // answer 500 on every URL no earlier route served, including ones later
+  // routes serve. Skip that file or object and keep serving the rest.
   for (const file of files.filter((f) => f.endsWith('.mjs')).sort()) {
-    const mod = await import(pathToFileURL(join(ROUTES_DIR, file)).href);
+    let mod;
+    try {
+      mod = await import(pathToFileURL(join(ROUTES_DIR, file)).href);
+    } catch (err) {
+      console.error(`routes/${file}: skipped — import failed: ${String(err?.message ?? err)}`);
+      continue;
+    }
+    if (!Object.hasOwn(mod, 'default')) continue;
     const defs = mod.default;
-    if (!defs) continue;
-    for (const route of Array.isArray(defs) ? defs : [defs]) routes.push(route);
+    for (const route of Array.isArray(defs) ? defs : [defs]) {
+      let defect;
+      try {
+        defect = routeDefect(route);
+      } catch (err) {
+        console.error(`routes/${file}: skipped — ${String(err?.message ?? err)}`);
+        continue;
+      }
+      if (defect) {
+        console.error(`routes/${file}: skipped — ${defect}`);
+        continue;
+      }
+      routes.push(route);
+    }
   }
   return routes;
 }

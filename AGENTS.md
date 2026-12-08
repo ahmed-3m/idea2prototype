@@ -16,13 +16,14 @@ Guidance for coding agents working on THIS repository.
 2. **Every template must pass check on a clean scaffold** — the engine suite enforces this; run it before claiming done: `node --test tests/engine.test.mjs`.
 3. **No destructive operations.** `new` refuses non-empty dirs; nothing deletes user files.
 4. Templates are exemplars: agents read them to learn the route contract. Keep them clean and commented.
-5. Route contract: `routes/*.mjs` default-export route objects `{ path, methods }`; handlers get `ctx = { url, params, req, res, body, rawBody }` and return `[status, payload, headers?]`; Buffer payloads send raw.
+5. Route contract (checked by `check` on `web` and `api` projects only — `cli`, `worker`, and `library` are not judged): `routes/*.mjs` default-export route objects `{ path, methods }`; handlers get `ctx = { url, params, req, res }` (plus `body` on non-empty JSON `POST`/`PUT`/`PATCH`, or `rawBody` on `multipart/form-data` — neither on `GET`) and return `[status, payload, headers?]`; Buffer payloads send raw. `check` fails its syntax step on a route object that breaks the contract and names the file; the servers skip such an object and keep serving the other routes.
 
 ## Windows pitfalls we already fixed (do not regress)
 
 - Normalize `\r\n` before parsing TAP from spawned `node --test`.
 - Strip `NODE_TEST_CONTEXT` from the env when spawning `node --test` from inside a test runner.
 - Use `process.execPath`, never `"node"`. Pass explicit test file paths to `node --test` — glob arguments need Node >= 21.
+- `--test-timeout` means three things across CI. Node 24+ applies it to each test; Node 20.11–20.x and 21.2–23 apply it to the whole test FILE and report `not ok N - <file>` even when every test in it passed; Node < 20.11 (including CI's Node 18) and 21.0–21.1 reject the flag and take the bare `--test` fallback, where `I2P_TEST_TIMEOUT_MS` sets only the whole-run spawn budget. Read the TAP's file-level entry (`failureType: 'testTimeoutFailure'`), never assume one shape — and run the suite on Node 22 as well as 24 before claiming done.
 
 ## Conventions
 

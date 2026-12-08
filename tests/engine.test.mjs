@@ -4,10 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, cp, symlink, utimes, chmod } from 'node:fs/promises';
-import { realpathSync, existsSync } from 'node:fs';
+import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, cp, symlink, utimes, chmod, stat, lstat } from 'node:fs/promises';
+import { realpathSync, existsSync, readdirSync } from 'node:fs';
 import { request } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -211,7 +211,7 @@ test('add auth-local keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /4 tests passed/); // 3 web + 1 auth session flow
+  assert.match(stdout, /4 tests passed/); // 3 web + 1 auth
 });
 
 // Shared helper for the template-behavior tests: boot a scaffold's server as
@@ -334,6 +334,85 @@ test('add auth-local passes check twice in a row (re-check loop)', async (t) => 
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
   assert.match(second.stdout, /4 tests passed/);
+});
+
+// HMAC key '' is public. An empty or whitespace-only data/.auth-secret used
+// to be trimmed to that key, so a cookie forged with it was accepted. Each
+// case boots its own server: the secret is cached in the process that read it.
+const EMPTY_SECRET_ERROR = 'data/.auth-secret is empty — put a secret in it, or delete it so a new one is generated (an empty secret signs sessions with a publicly known key)';
+
+function cookieForgedWithEmptyKey() {
+  const body = Buffer.from(JSON.stringify({ u: 'forged', exp: Date.now() + 60 * 60 * 1000 })).toString('base64url');
+  const mac = createHmac('sha256', '').update(body).digest('base64url');
+  return `i2p_session=${body}.${mac}`;
+}
+
+async function expectForgedCookieRefused(t, contents) {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  await mkdir(join(projectDir, 'data'), { recursive: true });
+  const secretPath = join(projectDir, 'data', '.auth-secret');
+  await writeFile(secretPath, contents);
+  const { port, stop } = await bootServer(t, projectDir);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/auth/me`, {
+      headers: { cookie: cookieForgedWithEmptyKey() },
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(res.status, 500);
+    assert.equal((await res.json()).error, EMPTY_SECRET_ERROR);
+    assert.equal(await readFile(secretPath, 'utf8'), contents); // not overwritten with a generated key
+  } finally {
+    await stop();
+  }
+}
+
+test('empty auth-secret plus a forged cookie is a 500', async (t) => {
+  await expectForgedCookieRefused(t, '');
+});
+
+test('whitespace-only auth-secret plus a forged cookie is a 500', async (t) => {
+  await expectForgedCookieRefused(t, ' \t\r\n');
+});
+
+test('absent auth-secret is created as one newline-terminated line and leaves no temp file', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  const { port, stop } = await bootServer(t, projectDir);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/auth/me`, {
+      headers: { cookie: cookieForgedWithEmptyKey() },
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(res.status, 401); // a real key was created, so the forged cookie is refused
+    const text = await readFile(join(projectDir, 'data', '.auth-secret'), 'utf8');
+    assert.match(text, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n$/);
+    const leftovers = (await readdir(join(projectDir, 'data'))).filter((name) => name.endsWith('.tmp'));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    await stop();
+  }
+});
+
+// Review of Loop F3 (CodeRabbit): the generated tests run in the USER'S
+// project, next to a dev server that may be reading the same files. A test
+// that empties data/.auth-secret and puts it back in `finally` leaves the key
+// empty whenever the run is killed in between — every auth request a 500
+// until someone fixes the file. Generated tests must leave the key alone; the
+// empty-secret regressions above run here, on disposable scaffolds.
+test('auth-local generated tests never rewrite data/.auth-secret', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  const first = await i2p(['check'], { cwd: projectDir });
+  assert.match(first.stdout, /PASS \(3\/3 passed\)/);
+  const secretPath = join(projectDir, 'data', '.auth-secret');
+  const created = await readFile(secretPath, 'utf8');
+  assert.match(created, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n$/);
+  // A time no run could produce: if the file is emptied and restored, its
+  // mtime moves even though its bytes come back.
+  const old = new Date('2020-01-01T00:00:00Z');
+  await utimes(secretPath, old, old);
+  const second = await i2p(['check'], { cwd: projectDir });
+  assert.match(second.stdout, /PASS \(3\/3 passed\)/);
+  assert.equal(await readFile(secretPath, 'utf8'), created);
+  assert.ok((await stat(secretPath)).mtimeMs < Date.now() - 24 * 60 * 60_000, 'data/.auth-secret was rewritten during check');
 });
 
 // Pins #19's composition story: stacking several features (auth + two CRUD
@@ -921,6 +1000,93 @@ test('unknown flags die with the allowed list instead of being ignored', async (
   );
 });
 
+// --resource is api-crud's option alone. Other features used to echo it and store it.
+test('add rejects --resource on a non-crud feature', async (t) => {
+  for (const feature of ['auth-local', 'upload']) {
+    const projectDir = await scaffold(t, {});
+    const markerBefore = await readFile(join(projectDir, '.idea2prototype.json'), 'utf8');
+    const listingBefore = (await readdir(projectDir)).sort();
+    await assert.rejects(
+      i2p(['add', feature, '--resource', '../../junk'], { cwd: projectDir }),
+      (err) => err.stderr.replace(/\r?\n$/, '') === `idea2prototype: --resource applies only to api-crud (e.g. --resource todos) — ${feature} takes no options`,
+    );
+    assert.equal(existsSync(join(projectDir, 'routes')), false, `${feature}: routes/ must not be created`);
+    assert.deepEqual((await readdir(projectDir)).sort(), listingBefore, `${feature}: nothing written`);
+    const markerAfter = await readFile(join(projectDir, '.idea2prototype.json'), 'utf8');
+    assert.equal(markerAfter, markerBefore, `${feature}: marker unchanged`);
+    assert.deepEqual(JSON.parse(markerAfter).features, [], `${feature}: features list stays empty`);
+  }
+});
+
+// Pins existing behaviour: an unknown feature dies in cmdAdd before --resource is considered.
+test('add nope --resource still dies with unknown feature', async () => {
+  await assert.rejects(
+    i2p(['add', 'nope', '--resource', 'x']),
+    (err) => /unknown feature "nope" — available:/.test(err.stderr ?? ''),
+  );
+});
+
+// Pins existing behaviour — passes on the pre-fix engine too. api-crud still records --resource.
+test('add api-crud --resource todos records the resource', async (t) => {
+  const projectDir = await scaffold(t, {});
+  const { stdout } = await i2p(['add', 'api-crud', '--resource', 'todos'], { cwd: projectDir });
+  assert.match(stdout, /added api-crud resource "todos"/);
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.equal(marker.features.length, 1);
+  assert.equal(marker.features[0].name, 'api-crud');
+  assert.equal(marker.features[0].resource, 'todos');
+  assert.equal(existsSync(join(projectDir, 'routes', 'todos.mjs')), true);
+});
+
+test('new app --template=api scaffolds the api template', async (t) => {
+  const base = await mkdtemp(join(tmpdir(), 'i2p-eqtpl-'));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await i2p(['new', 'app', '--template=api'], { cwd: base });
+  const marker = JSON.parse(await readFile(join(base, 'app', '.idea2prototype.json'), 'utf8'));
+  assert.equal(marker.template, 'api');
+});
+
+test('equals form rejects an empty value and a boolean value', async (t) => {
+  const dir = await scaffold(t, { template: 'cli' });
+  await assert.rejects(
+    i2p(['check', '--json=true'], { cwd: dir }),
+    (err) => /flag "--json" takes no value \(allowed: --json\)/.test(err.stderr ?? '')
+      && !/flag "--json=/.test(err.stderr ?? ''),
+  );
+  const base = await mkdtemp(join(tmpdir(), 'i2p-eqempty-'));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await assert.rejects(
+    i2p(['new', 'app', '--template='], { cwd: base }),
+    (err) => /flag "--template" needs a value \(allowed:/.test(err.stderr ?? '')
+      && !/flag "--template="/.test(err.stderr ?? ''),
+  );
+  assert.equal(existsSync(join(base, 'app')), false);
+});
+
+// Pins existing behaviour — passes on the pre-fix engine too. The `=` split
+// must stay limited to `--` tokens; a positional with an `=` was never a flag.
+test('positional a=b is not an unknown flag', async (t) => {
+  const dir = await scaffold(t, { template: 'cli' });
+  await assert.rejects(
+    i2p(['check', 'a=b'], { cwd: dir }),
+    (err) => /no such directory/.test(err.stderr ?? '') && !/unknown flag/.test(err.stderr ?? ''),
+  );
+});
+
+test('subcommand --help and -h print usage', async () => {
+  const { stdout: helpOut } = await i2p(['help']);
+  const helpFirst = helpOut.split(/\r?\n/)[0];
+  const version = JSON.parse(await readFile(join(HERE, '..', 'package.json'), 'utf8')).version;
+  assert.match(helpFirst, /^idea2prototype /);
+  assert.ok(helpFirst.includes(version), helpFirst);
+  for (const command of ['new', 'add', 'check', 'doctor', 'verify', 'map', 'list']) {
+    for (const flag of ['--help', '-h']) {
+      const { stdout } = await i2p([command, flag]);
+      assert.equal(stdout.split(/\r?\n/)[0], helpFirst, `${command} ${flag}`);
+    }
+  }
+});
+
 // extra positionals are not silently ignored either: `verify a b` that
 // quietly ignores b and checks a is a silent wrong answer. (check/map/verify
 // accept ONE optional directory; a second positional still dies.)
@@ -1026,10 +1192,53 @@ test('list --json emits machine-readable templates and features', async () => {
 
 test('check returns promptly — no lingering timeout timer', async (t) => {
   const projectDir = await scaffold(t, {});
-  const started = Date.now();
-  await i2p(['check'], { cwd: projectDir });
-  const elapsed = Date.now() - started;
-  assert.ok(elapsed < 10_000, `check took ${elapsed}ms — a leaked withTimeout timer adds ~15s of dead time`);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawn(process.execPath, [SCRIPT, 'check'], {
+    cwd: projectDir,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let lastChunk = Date.now();
+  child.stdout.on('data', (chunk) => {
+    lastChunk = Date.now();
+    stdout += chunk;
+  });
+  child.stderr.resume();
+  const { exitCode, exitAt } = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('never exited'));
+    }, 30_000);
+    let exitCode = null;
+    let exitAt = 0;
+    let exited = false;
+    let stdoutClosed = false;
+    const done = () => {
+      if (!exited || !stdoutClosed) return;
+      clearTimeout(timer);
+      resolve({ exitCode, exitAt });
+    };
+    child.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once('exit', (code) => {
+      exited = true;
+      exitCode = code;
+      exitAt = Date.now();
+      done();
+    });
+    child.stdout.on('close', () => {
+      stdoutClosed = true;
+      done();
+    });
+  });
+  assert.match(stdout, /^Idea2Prototype check — PASS /m);
+  const dead = exitAt - lastChunk;
+  assert.ok(dead < 3000, `dead time after the last stdout chunk was ${dead}ms`);
+  assert.equal(exitCode, 0);
 });
 
 test('user uploads are never syntax-checked', async (t) => {
@@ -1640,13 +1849,286 @@ test('a lock far older than any run is taken over even if its pid looks alive', 
   const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
   t.after(() => rm(lockPath, { force: true }));
 
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
   await writeFile(lockPath, String(process.pid)); // alive: this test process
   const old = new Date(Date.now() - 31 * 60_000);
   await utimes(lockPath, old, old);
-  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, timeout: 20_000 });
+  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
   assert.doesNotMatch(stderr, /waiting for another run/);
   const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
   assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+});
+
+// Review of Loop F1 (Cursor Bugbot): a raised I2P_TEST_TIMEOUT_MS lets one run
+// legitimately take up to 30 minutes, but every lock was stale after 30 — a
+// second run then took over the lock of a live one and both ran at once. The
+// stale age follows the budget now; with the default it is still 30 minutes
+// (the test above).
+test("a raised test budget keeps a live holder's lock from being judged stale", async (t) => {
+  const projectDir = await scaffold(t, {});
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, String(process.pid)); // alive: this test process
+  const old = new Date(Date.now() - 35 * 60_000); // past the default stale age
+  await utimes(lockPath, old, old);
+  const child = spawn(process.execPath, [SCRIPT, 'add', 'cors'], {
+    cwd: projectDir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '900000' }, // a 15-minute budget: runs may last 30
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'a lock younger than the budget allows must be waited for, not taken over');
+  assert.equal(child.exitCode, null, 'add must wait, not run alongside the holder');
+  assert.equal((await stat(lockPath)).mtimeMs < Date.now() - 30 * 60_000, true, 'the holder\'s lock was rewritten');
+  assert.equal(await readFile(lockPath, 'utf8'), String(process.pid), 'the holder\'s lock pid was overwritten');
+  await rm(lockPath); // the holder lets go
+  assert.equal(await exited, 0, stderr);
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+});
+
+// Review of Loop F5 (CodeRabbit Major): the holder records its own stale-age
+// limit in the lock file so a default-env waiter or doctor respects a live
+// raised-budget run instead of taking over or flagging it stale, while a dead
+// holder still recovers immediately.
+test('a live holder records its raised lock budget so default-env add and doctor respect it while dead holders recover immediately', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const sigDir = await mkdtemp(join(tmpdir(), 'i2p-lock-sig-'));
+  t.after(() => rm(sigDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const readyFile = join(sigDir, 'ready');
+  const releaseFile = join(sigDir, 'release');
+  t.after(() => writeFile(releaseFile, 'go').catch(() => {}));
+  await writeFile(join(projectDir, 'tests', 'zz-hold.test.mjs'), [
+    "import test from 'node:test';",
+    "import { existsSync, writeFileSync } from 'node:fs';",
+    "test('hold lock briefly', async () => {",
+    "  writeFileSync(process.env.I2P_HOLD_READY, 'ready');",
+    '  const stop = Date.now() + 25_000;',
+    '  while (Date.now() < stop && !existsSync(process.env.I2P_HOLD_RELEASE)) {',
+    '    await new Promise((r) => setTimeout(r, 50));',
+    '  }',
+    '});',
+    '',
+  ].join('\n'));
+
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
+  t.after(() => rm(lockPath, { force: true }));
+  t.after(() => rm(metaPath, { force: true }));
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  const holder = spawn(process.execPath, [SCRIPT, 'check'], {
+    cwd: projectDir,
+    env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000', I2P_HOLD_READY: readyFile, I2P_HOLD_RELEASE: releaseFile },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const holderExited = new Promise((resolve) => holder.once('exit', resolve));
+  let holderErr = '';
+  holder.stderr.on('data', (c) => { holderErr += c; });
+  t.after(() => holder.kill());
+
+  const readyDeadline = Date.now() + 25_000;
+  while (Date.now() < readyDeadline && holder.exitCode === null && !existsSync(readyFile)) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(readyFile), `holder never reached test: ${holderErr}`);
+  // Lock body stays a bare PID so older pinned engines (which parse Number(seen)) still read it.
+  assert.equal(await readFile(lockPath, 'utf8'), String(holder.pid));
+  const holderMeta = JSON.parse(await readFile(metaPath, 'utf8'));
+  assert.equal(holderMeta.pid, holder.pid);
+  assert.equal(holderMeta.maxAgeMs, 2_400_000);
+
+  const old = new Date(Date.now() - 35 * 60_000);
+  await utimes(lockPath, old, old);
+
+  const doc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(doc.stdout, new RegExp(`lock\\s+WARN\\s+active lock file \\(35m old, pid ${holder.pid}\\)`));
+
+  const waiter = spawn(process.execPath, [SCRIPT, 'add', 'cors'], {
+    cwd: projectDir,
+    env: cleanEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const waiterExited = new Promise((resolve) => waiter.once('exit', resolve));
+  let waiterErr = '';
+  waiter.stderr.on('data', (c) => { waiterErr += c; });
+  t.after(() => waiter.kill());
+
+  const waitDeadline = Date.now() + 15_000;
+  while (Date.now() < waitDeadline && waiter.exitCode === null && !/waiting for another run/.test(waiterErr)) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.match(waiterErr, new RegExp(`waiting for another run \\(pid ${holder.pid}\\)`));
+  assert.equal(waiter.exitCode, null, 'default-env add must wait for a live raised-budget holder');
+
+  await writeFile(releaseFile, 'go');
+  assert.equal(await holderExited, 0, holderErr);
+  assert.equal(await waiterExited, 0, waiterErr);
+  assert.equal(existsSync(metaPath), false, 'lock meta sidecar must be cleaned up on release');
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+
+  // A stale meta sidecar from an earlier holder must not apply to a successor lock.
+  await writeFile(lockPath, String(process.pid));
+  await utimes(lockPath, old, old);
+  await writeFile(metaPath, JSON.stringify({ pid: process.pid, dev: '0', ino: '0', maxAgeMs: 2_400_000 }));
+  const successorDoc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(successorDoc.stdout, /lock\s+WARN\s+stale lock file \(35m old, pid \d+ — exceeds 30m limit\)/);
+  await rm(lockPath, { force: true });
+  await rm(metaPath, { force: true });
+
+  // Dead holder with a valid generation-matched raised budget still recovers immediately.
+  await writeFile(lockPath, '2147483646');
+  const deadSt = await stat(lockPath, { bigint: true });
+  await writeFile(metaPath, JSON.stringify({
+    pid: 2147483646,
+    dev: String(deadSt.dev),
+    ino: String(deadSt.ino),
+    maxAgeMs: 2_400_000,
+  }));
+  const deadDoc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(deadDoc.stdout, /lock\s+WARN\s+stale lock file \([^)]*pid 2147483646 — pid 2147483646 dead\)/);
+  const recovered = await i2p(['add', 'rate-limit'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.doesNotMatch(recovered.stderr, /waiting for another run/);
+  assert.equal(existsSync(metaPath), false);
+});
+
+// Security review of Loop F8 (Cursor Security): `.meta` lives in the shared OS
+// temp dir alongside `.lock`, so it must be created exclusively (`wx`) and
+// never follow symlinks or crash takeover when a non-file obstacle occupies
+// `${lockPath}.meta`.
+test('lock meta sidecar replaces a stale regular file and tolerates a non-file obstacle during takeover', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const sigDir = await mkdtemp(join(tmpdir(), 'i2p-meta-sig-'));
+  t.after(() => rm(sigDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const readyFile = join(sigDir, 'ready');
+  const releaseFile = join(sigDir, 'release');
+  t.after(() => writeFile(releaseFile, 'go').catch(() => {}));
+  await writeFile(join(projectDir, 'tests', 'zz-hold.test.mjs'), [
+    "import test from 'node:test';",
+    "import { existsSync, writeFileSync } from 'node:fs';",
+    "test('hold lock briefly', async () => {",
+    "  writeFileSync(process.env.I2P_HOLD_READY, 'ready');",
+    '  const stop = Date.now() + 25_000;',
+    '  while (Date.now() < stop && !existsSync(process.env.I2P_HOLD_RELEASE)) {',
+    '    await new Promise((r) => setTimeout(r, 50));',
+    '  }',
+    '});',
+    '',
+  ].join('\n'));
+
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
+  t.after(() => rm(lockPath, { recursive: true, force: true }));
+  t.after(() => rm(metaPath, { recursive: true, force: true }));
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  // 1. Stale regular `.meta` left behind after a crash is replaced by the new holder.
+  await writeFile(metaPath, JSON.stringify({ pid: 1, dev: '0', ino: '0', maxAgeMs: 2_400_000 }));
+  const holder = spawn(process.execPath, [SCRIPT, 'check'], {
+    cwd: projectDir,
+    env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000', I2P_HOLD_READY: readyFile, I2P_HOLD_RELEASE: releaseFile },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const holderExited = new Promise((resolve) => holder.once('exit', resolve));
+  let holderErr = '';
+  holder.stderr.on('data', (c) => { holderErr += c; });
+  t.after(() => holder.kill());
+
+  const readyDeadline = Date.now() + 25_000;
+  while (Date.now() < readyDeadline && holder.exitCode === null && !existsSync(readyFile)) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(readyFile), `holder never reached test: ${holderErr}`);
+  const st = await stat(lockPath, { bigint: true });
+  const metaSt = await lstat(metaPath, { bigint: true });
+  assert.equal(metaSt.mode & 0o444n, st.mode & 0o444n, 'lock meta sidecar must match lock readability across users');
+  const freshMeta = JSON.parse(await readFile(metaPath, 'utf8'));
+  assert.equal(freshMeta.pid, holder.pid);
+  assert.equal(freshMeta.dev, String(st.dev));
+  assert.equal(freshMeta.ino, String(st.ino));
+  assert.equal(freshMeta.maxAgeMs, 2_400_000);
+  await writeFile(releaseFile, 'go');
+  assert.equal(await holderExited, 0, holderErr);
+  assert.equal(existsSync(metaPath), false);
+
+  // 2. Non-file obstacle (directory) at `.meta` must neither break stale takeover nor be deleted.
+  await writeFile(lockPath, '2147483646');
+  await mkdir(metaPath);
+  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.doesNotMatch(stderr, /waiting for another run/);
+  assert.equal((await lstat(metaPath)).isDirectory(), true, 'non-file .meta obstacle must not be removed');
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+});
+
+test('lock meta sidecar never follows a pre-planted symlink on write, read, or release', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const victimDir = await mkdtemp(join(tmpdir(), 'i2p-meta-sym-'));
+  t.after(() => rm(victimDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const canary = join(victimDir, 'canary.txt');
+  await writeFile(canary, 'do-not-overwrite\n');
+
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
+  t.after(() => rm(lockPath, { force: true }));
+  t.after(() => rm(metaPath, { force: true }));
+
+  try {
+    await symlink(canary, metaPath);
+  } catch (err) {
+    t.skip(`symlink unavailable here (${err.code})`);
+    return;
+  }
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  // Write + release must not follow or unlink the pre-planted symlink.
+  await i2p(['check'], { cwd: projectDir, env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000' } });
+  assert.equal(await readFile(canary, 'utf8'), 'do-not-overwrite\n', 'symlink target must not be overwritten');
+  assert.equal((await lstat(metaPath)).isSymbolicLink(), true, 'pre-planted symlink must not be unlinked');
+
+  // Read must not follow a symlink even if its target holds valid generation-matched JSON.
+  await writeFile(lockPath, String(process.pid));
+  const st = await stat(lockPath, { bigint: true });
+  const old = new Date(Date.now() - 35 * 60_000);
+  await utimes(lockPath, old, old);
+  await writeFile(canary, JSON.stringify({
+    pid: process.pid,
+    dev: String(st.dev),
+    ino: String(st.ino),
+    maxAgeMs: 2_400_000,
+  }));
+  const doc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(doc.stdout, /lock\s+WARN\s+stale lock file \(35m old, pid \d+ — exceeds 30m limit\)/);
+
+  // Stale takeover must also leave the symlink untouched while recovering the dead lock.
+  await writeFile(lockPath, '2147483646');
+  await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.equal((await lstat(metaPath)).isSymbolicLink(), true, 'stale takeover must not unlink a symlink .meta');
 });
 
 // Review of H7 (CodeRabbit): when the lock cannot be created at all, add used
@@ -1842,8 +2324,10 @@ test('doctor on a clean web scaffold exits 0 with all checks present and no warn
   assert.match(stdout, /lock\s+PASS/);
   assert.match(stdout, /stores\s+PASS/);
   assert.match(stdout, /check-script\s+PASS/);
+  assert.match(stdout, /gitignore\s+PASS/);
   assert.match(stdout, /spec\s+PASS/);
   assert.match(stdout, /routes-vs-manifest\s+PASS/);
+  assert.match(stdout, /route-exports\s+PASS/);
   assert.doesNotMatch(stdout, /stores\s+WARN/);
   assert.doesNotMatch(stdout, /lock\s+WARN/);
 
@@ -1853,9 +2337,9 @@ test('doctor on a clean web scaffold exits 0 with all checks present and no warn
   // macOS getcwd() canonicalizes /var -> /private/var, so compare real paths
   assert.equal(doc.project, realpathSync(projectDir));
   assert.ok(Array.isArray(doc.checks));
-  assert.equal(doc.checks.length, 8);
+  assert.equal(doc.checks.length, 10);
   const names = doc.checks.map((c) => c.name);
-  assert.deepEqual(names, ['node', 'marker', 'engine', 'lock', 'stores', 'check-script', 'spec', 'routes-vs-manifest']);
+  assert.deepEqual(names, ['node', 'marker', 'engine', 'lock', 'stores', 'check-script', 'gitignore', 'spec', 'routes-vs-manifest', 'route-exports']);
   assert.ok(doc.checks.every((c) => c.status === 'pass'));
 });
 
@@ -1887,16 +2371,41 @@ test('doctor reports a stale lock file and does not delete or acquire it', async
   const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
   t.after(() => rm(lockPath, { force: true }));
 
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
   await writeFile(lockPath, String(process.pid));
   const old = new Date(Date.now() - 31 * 60_000);
   await utimes(lockPath, old, old);
 
-  const { stdout } = await i2p(['doctor'], { cwd: projectDir });
+  const { stdout } = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
   assert.match(stdout, /lock\s+WARN/);
   assert.match(stdout, /stale/);
   assert.ok(existsSync(lockPath), 'doctor must not delete the lock file');
   const content = await readFile(lockPath, 'utf8');
   assert.equal(content, String(process.pid), 'doctor must not acquire or overwrite the lock');
+});
+
+// Same review as the lock takeover above: doctor judges a lock by the same
+// stale age a run uses, so it must follow I2P_TEST_TIMEOUT_MS too — otherwise
+// it would call a live run's lock stale and send the user to delete it.
+test('doctor calls a 35-minute-old lock stale by default and active with a raised test budget', async (t) => {
+  const projectDir = await scaffold(t, {});
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  t.after(() => rm(lockPath, { force: true }));
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  await writeFile(lockPath, String(process.pid));
+  const old = new Date(Date.now() - 35 * 60_000);
+  await utimes(lockPath, old, old);
+
+  const byDefault = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(byDefault.stdout, /lock\s+WARN\s+stale lock file \(35m old, pid \d+ — exceeds 30m limit\)/);
+  const raised = await i2p(['doctor'], { cwd: projectDir, env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000' } });
+  assert.match(raised.stdout, /lock\s+WARN\s+active lock file \(35m old, pid \d+\)/);
+  assert.equal(await readFile(lockPath, 'utf8'), String(process.pid), 'doctor must not touch the lock file');
 });
 
 test('doctor dies on a foreign directory without .idea2prototype.json', async (t) => {
@@ -1996,4 +2505,1202 @@ test('doctor warns when the marker features field is not a list', async (t) => {
   await writeFile(markerPath, JSON.stringify(marker, null, 2));
   const { stdout } = await i2p(['doctor'], { cwd: projectDir });
   assert.match(stdout, /marker\s+WARN.*"features" is not a list/);
+});
+
+// ---------------------------------------------------------------------------
+// Regressions from the 2026-12-07 review (gitignore shipping, budgets, doctor)
+// ---------------------------------------------------------------------------
+
+test('a scaffold built from the npm package shape still gets a .gitignore for every template', async (t) => {
+  const holder = await mkdtemp(join(tmpdir(), 'i2p-packshape-'));
+  t.after(() => rm(holder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const skill = join(holder, 'node_modules', '@ahmed-3m', 'idea2prototype', 'skills', 'idea2prototype');
+  // npm pack drops every file named .gitignore. The templates ship .gitignore.tmpl
+  // instead; `new` renames it. This copy is that package shape.
+  await cp(join(HERE, '..', 'skills', 'idea2prototype'), skill, {
+    recursive: true,
+    filter: (src) => !src.endsWith('.gitignore'),
+  });
+  const engine = join(skill, 'scripts', 'idea2prototype.mjs');
+  for (const template of ['web', 'api', 'cli', 'worker', 'library']) {
+    await run(process.execPath, [engine, 'new', template, '--template', template], { cwd: holder, timeout: 60_000 });
+    const text = await readFile(join(holder, template, '.gitignore'), 'utf8');
+    for (const rule of ['data/', 'node_modules/', '.env', 'uploads/']) {
+      assert.match(text, new RegExp(`^${rule.replace(/[./]/g, '\\$&')}$`, 'm'), `${template} .gitignore lacks ${rule}`);
+    }
+  }
+});
+
+test('uploads/ is ignored in an upload scaffold', async (t) => {
+  const project = await scaffold(t, { feature: 'upload' });
+  assert.match(await readFile(join(project, '.gitignore'), 'utf8'), /^uploads\/$/m);
+});
+
+test('check run twice on an upload scaffold leaves nothing in uploads/', { timeout: 180_000 }, async (t) => {
+  const project = await scaffold(t, { feature: 'upload' });
+  await i2p(['check'], { cwd: project });
+  await i2p(['check'], { cwd: project });
+  const left = existsSync(join(project, 'uploads')) ? (await readdir(join(project, 'uploads'))).length : 0;
+  assert.equal(left, 0, 'files accumulate in uploads/ on every check');
+});
+
+test('I2P_TEST_TIMEOUT_MS rejects an invalid value and a hanging test gets a timeout verdict naming the bound that cut it', { timeout: 90_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-budget-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('hangs', () => new Promise(() => {}));",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  for (const bad of ['soon', '99']) {
+    await assert.rejects(
+      i2p(['verify'], { cwd: dir, env: { ...process.env, I2P_TEST_TIMEOUT_MS: bad } }),
+      (err) => /I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100/.test(`${err.stderr}\n${err.message}`),
+      `expected a rejection for I2P_TEST_TIMEOUT_MS=${bad}`,
+    );
+  }
+  // The same hanging test is ended by whichever bound comes first, and the
+  // verdict names that bound. Node 24's runner reports the test at the budget
+  // but the interval keeps the process alive, so the spawn budget — floored at
+  // 10 s — is what ends the run. Node 22's runner applies --test-timeout to the
+  // whole file and ends the run itself at the budget. Both are timeout
+  // verdicts; "? failed of ?" and spawn plumbing are regressions (#57.3).
+  for (const ms of ['100', '1000']) {
+    const err = await i2p(['verify', '--json'], {
+      cwd: dir,
+      env: { ...process.env, I2P_TEST_TIMEOUT_MS: ms },
+    }).then(() => null, (e) => e);
+    assert.ok(err, `t=${ms} must fail the hanging test`);
+    const tests = JSON.parse(err.stdout).steps.find((s) => s.name === 'tests');
+    assert.ok(
+      tests.detail === 'tests timed out after 10s — no summary produced'
+        || tests.detail === `tests timed out — the runner's own timeout killed the blocked test (after ${ms}ms)`,
+      `t=${ms} detail: ${tests?.detail}`,
+    );
+  }
+});
+
+test('a passing test that prints unknown option runs exactly once', async (t) => {
+  const holder = await mkdtemp(join(tmpdir(), 'i2p-once-'));
+  t.after(() => rm(holder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await i2p(['new', 'app'], { cwd: holder });
+  const project = join(holder, 'app');
+  const counter = join(holder, 'runs.txt');
+  await writeFile(join(project, 'tests', 'zz-usage.test.mjs'), [
+    "import test from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import { appendFileSync } from 'node:fs';",
+    "test('our CLI usage names the unknown option', () => {",
+    "  assert.match(\"error: unknown option '--foo'\", /unknown option/);",
+    "  appendFileSync(process.env.I2P_COUNTER_FILE, 'ran\\n');",
+    "  console.log(\"usage: error: unknown option '--foo'\");",
+    "  console.log('node: bad option: --bar');",
+    '});',
+    '',
+  ].join('\n'));
+  await i2p(['check'], { cwd: project, env: { ...process.env, I2P_COUNTER_FILE: counter } });
+  const runs = (await readFile(counter, 'utf8')).match(/ran/g)?.length ?? 0;
+  assert.equal(runs, 1, `test file executed ${runs}x`);
+});
+
+// Review of Loop F1 (CodeRabbit): on Node < 20.11 the bare fallback drops
+// --test-timeout. When the user explicitly set I2P_TEST_TIMEOUT_MS, say so on
+// stderr instead of letting them think each test is bounded by it.
+test('on a Node whose test runner lacks --test-timeout, setting I2P_TEST_TIMEOUT_MS warns on stderr', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-notimeout-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  const probe = spawnSync(process.execPath, ['--test', '--test-timeout=1000', 'a.test.mjs'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 15_000,
+    env: cleanEnv,
+  });
+  if (probe.error) throw probe.error;
+  if (probe.status === 0) {
+    return t.skip('this Node supports --test-timeout');
+  }
+  assert.match(probe.stderr ?? '', /: bad option: --test-timeout\b/, `unexpected probe failure (status ${probe.status}): ${probe.stderr}`);
+  const silent = await i2p(['verify'], { cwd: dir, env: cleanEnv });
+  assert.doesNotMatch(silent.stderr, /no --test-timeout/);
+  const warned = await i2p(['verify'], { cwd: dir, env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '1000' } });
+  assert.match(warned.stdout, /PASS \(2\/3 passed\)/);
+  assert.match(warned.stderr, /this Node's test runner has no --test-timeout — I2P_TEST_TIMEOUT_MS sets only the whole-run budget \(10s\)/);
+});
+
+// What the tests step says when every reported test passed and a bound still
+// had to end the run — one wording per bound. Node 24's runner never fires for
+// a leaked handle, so the spawn budget ends the run; Node 22's runner applies
+// --test-timeout to the whole file and ends it at the budget, naming the file.
+const LEAK_BY_SPAWN_BUDGET = {
+  detail: '1 test passed, but the run never finished — a leaked handle or a suite slower than the spawn budget',
+  notes: [
+    'a leaked handle (timer, socket, or server) keeps the process open after the last passing test, or the suite ran out of spawn budget',
+    'the test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
+  ],
+};
+const LEAK_BY_RUNNER = (file) => ({
+  detail: `1 test passed, but ${file} never finished — a leaked handle, a test that never settles, or a file that needs more than the budget`,
+  notes: [
+    'on this Node version the runner applies the budget to the whole test FILE (all of its tests together), not to one test — Node 24 and newer apply it to each test',
+    'the budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100): raise it if the file is merely long, otherwise find the handle, or the test that never settles, that keeps it open',
+  ],
+});
+const testsStep = (err) => JSON.parse(err.stdout).steps.find((s) => s.name === 'tests');
+
+// Does this Node's runner apply --test-timeout to the whole FILE (Node
+// 20.11–22) or to each test (Node 24 and newer)? Measured on the runner, not
+// looked up by version: a file that spends longer than the budget before its
+// only — passing — test times out only on a file-level runner.
+async function runnerBoundsTheWholeFile(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-runner-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'probe.test.mjs'), [
+    "import test from 'node:test';",
+    'await new Promise((resolve) => setTimeout(resolve, 700));',
+    "test('past the budget, but instant', () => {});",
+    '',
+  ].join('\n'));
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const res = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-timeout=300', 'probe.test.mjs'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env,
+  });
+  const out = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+  if (res.error) throw new Error(`whole-file timeout probe failed: ${res.error.message}`);
+  if (/test timed out after 300ms/.test(out)) return true;
+  if (res.status === 0 || /: bad option: --test-timeout\b/.test(res.stderr ?? '')) return false;
+  throw new Error(`inconclusive whole-file timeout probe (status=${res.status}): ${out}`);
+}
+
+test('tests that pass and then keep the process alive are diagnosed as a leaked handle or a slow suite', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-leak-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('passes instantly', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'a run that never finishes must fail');
+  const step = testsStep(err);
+  const got = JSON.stringify({ detail: step.detail, notes: step.notes });
+  assert.ok(
+    got === JSON.stringify(LEAK_BY_SPAWN_BUDGET) || got === JSON.stringify(LEAK_BY_RUNNER('a.test.mjs')),
+    `unexpected verdict: ${got}`,
+  );
+});
+
+// REGRESSION. Where the runner bounds the whole file, a file of healthy tests
+// that together outrun the budget is cut exactly like a hung one, and was
+// reported as "the runner's own timeout killed the blocked test" — pointing at
+// a blocked test that does not exist.
+test('a healthy test file slower than the whole-file budget is not reported as a blocked test', { timeout: 60_000 }, async (t) => {
+  if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole (--test-timeout is per test, or unsupported): the file below simply passes');
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-longfile-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  // Each slow test fits the 1000ms budget; together they outrun it. The
+  // runner's clock starts when the file starts loading, so whether the first
+  // slow test has reported by the cut depends on how fast Node booted: 1 or 2.
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('instant', () => {});",
+    "for (const n of [1, 2, 3]) test(`slow ${n}`, async () => { await new Promise((resolve) => setTimeout(resolve, 700)); });",
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'the file must exceed the budget');
+  const step = testsStep(err);
+  assert.match(
+    step.detail,
+    /^[12] tests? passed, but a\.test\.mjs never finished — a leaked handle, a test that never settles, or a file that needs more than the budget$/,
+    `detail: ${step.detail}`,
+  );
+  assert.deepEqual(step.notes, LEAK_BY_RUNNER('a.test.mjs').notes);
+});
+
+// REGRESSION. The commonest way a suite both fails and hangs: a test throws
+// before closing the server or timer it opened. The TAP names the failing
+// test, but every run that never finishes used to get the bare timeout verdict
+// ("no summary produced" where the spawn budget ends it, "the runner's own
+// timeout killed the blocked test" where the runner does) and the name was
+// lost with it.
+test('a failing test is named even when a handle it left open keeps the run from finishing', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-failsleak-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('fails before closing its server', () => { throw new Error('boom'); });",
+    'setInterval(() => {}, 1000); // the server the test never closed',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  // A run the runner ends prints a summary; one the spawn budget kills prints
+  // none, and only the TAP lines are left to count.
+  assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
+  assert.deepEqual(step.notes, [
+    'fails before closing its server',
+    'after that the run never finished: a handle (server, timer, socket) that a failing test left open keeps the process alive',
+  ]);
+});
+
+// REGRESSION (Windows). A dash-led test file is passed to the runner as an
+// absolute path, and the runner prints that name with its backslashes doubled
+// (`D:\\tmp\\…\\-x.test.mjs`). The entry was never recognised as the file.
+test('a dash-led test file is still the file when the runner times it out', { timeout: 60_000 }, async (t) => {
+  if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole (--test-timeout is per test, or unsupported): nothing times out below');
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-dashleak-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, '-x.test.mjs'), [
+    "import test from 'node:test';",
+    "test('passes instantly', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'a run that never finishes must fail');
+  const step = testsStep(err);
+  const got = JSON.stringify({ detail: step.detail, notes: step.notes });
+  assert.equal(got, JSON.stringify(LEAK_BY_RUNNER('-x.test.mjs')));
+});
+
+// Review of Loop F4 (CodeRabbit): Node's --test-timeout rejects values above
+// INT32_MAX (2147483647) with ERR_OUT_OF_RANGE, even though the spawn budget
+// caps at 30 minutes. Reject out-of-range values up front with a clear message.
+test('I2P_TEST_TIMEOUT_MS rejects values above the runner 32-bit timeout limit', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-maxbudget-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
+  await assert.rejects(
+    i2p(['verify'], { cwd: dir, env: { ...process.env, I2P_TEST_TIMEOUT_MS: '2147483648' } }),
+    (err) => /I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100 \(max 2147483647\)/.test(`${err.stderr}\n${err.message}`),
+    '2147483648 must be rejected before spawning node --test',
+  );
+});
+
+// Review of Loop F4 (Cursor Bugbot + CodeRabbit): matching TAP entry titles by
+// endsWith misclassified a test whose title ends with a test filename as a
+// file-level entry, hiding the failure behind the timeout verdict.
+test('a failing test whose title ends with a test filename is still reported', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-suffixtitle-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('renders a.test.mjs', () => { throw new Error('boom'); });",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
+  assert.ok(step.notes.includes('renders a.test.mjs'), `notes: ${JSON.stringify(step.notes)}`);
+});
+
+// Review of Loop F4 (Cursor Bugbot): a top-level throw emits only a file-level
+// `not ok` with failureType testCodeFailure. Filtering out all file-matching
+// entries hid the crash behind a later file's timeout or leaked-handle verdict.
+test('a top-level crash in one test file is not hidden when another file times out', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-topcrash-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a-crash.test.mjs'), "throw new Error('top boom');\n");
+  await writeFile(join(dir, 'b-hang.test.mjs'), [
+    "import test from 'node:test';",
+    "test('ok', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
+  assert.ok(
+    step.notes.some((n) => /a-crash\.test\.mjs/.test(n)),
+    `expected a-crash.test.mjs in notes: ${JSON.stringify(step.notes)}`,
+  );
+});
+
+// Review of Loop F4 (Cursor Bugbot): endsWith matched ba.test.mjs against the
+// earlier file a.test.mjs and blamed the wrong file in the timeout verdict.
+test('a file whose name ends with another test file name blames the timed-out file', { timeout: 60_000 }, async (t) => {
+  if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole');
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-suffixfile-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), "import test from 'node:test';\ntest('fast', () => {});\n");
+  await writeFile(join(dir, 'ba.test.mjs'), [
+    "import test from 'node:test';",
+    "test('passes then leaks', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  assert.match(step.detail, /^2 tests passed, but ba\.test\.mjs never finished /, `detail: ${step.detail}`);
+});
+
+test('verify returns by itself when close works but a timer stays running', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-watchdog-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'server.mjs'), [
+    "import { createServer } from 'node:http';",
+    'const timer = setInterval(() => {}, 1000); // close() does not clear this',
+    'export async function start(port = 3000) {',
+    "  const server = createServer((req, res) => res.end('{\"status\":\"ok\"}'));",
+    "  await new Promise((r) => server.listen(port, '127.0.0.1', r));",
+    '  return { port: server.address().port, async close() { await new Promise((r) => server.close(r)); } };',
+    '}',
+    '',
+  ].join('\n'));
+  const res = spawnSync(process.execPath, [SCRIPT, 'verify', '--json'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.ifError(res.error);
+  assert.equal(JSON.parse(res.stdout).status, 'PASS');
+});
+
+// Deny directory listing only: POSIX 111 can still traverse and read known
+// files; Windows (RD) is the list/read-data right. Always restored in finally.
+function setDirListing(dir, locked) {
+  if (process.platform === 'win32') {
+    const who = `${process.env.USERDOMAIN}\\${process.env.USERNAME}`;
+    const args = locked ? [dir, '/deny', `${who}:(RD)`] : [dir, '/remove:d', who];
+    return spawnSync('icacls', args, { encoding: 'utf8' });
+  }
+  return spawnSync('chmod', [locked ? '111' : '755', dir], { encoding: 'utf8' });
+}
+
+test('an unreadable nested directory still yields a PASS that mentions the skip', async (t) => {
+  const project = await scaffold(t, {});
+  const locked = join(project, 'locked');
+  await mkdir(locked);
+  await writeFile(join(locked, 'a.js'), 'const x = 1;\n');
+  setDirListing(locked, true);
+  try {
+    let denied = false;
+    try { readdirSync(locked); } catch { denied = true; }
+    if (!denied) t.skip('directory listing was not denied — the permission change did not take effect');
+    const { stdout } = await i2p(['check'], { cwd: project });
+    assert.match(stdout, /^Idea2Prototype check — PASS /m);
+    assert.match(stdout, /1 unreadable directory skipped/);
+  } finally {
+    setDirListing(locked, false);
+  }
+});
+
+test('an unreadable project root yields a FAIL that names the root', async (t) => {
+  const project = await scaffold(t, {});
+  setDirListing(project, true);
+  try {
+    let denied = false;
+    try { readdirSync(project); } catch { denied = true; }
+    if (!denied) t.skip('directory listing was not denied — the permission change did not take effect');
+    const res = spawnSync(process.execPath, [SCRIPT, 'check'], {
+      cwd: project,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    const out = res.stdout ?? '';
+    assert.match(out, /project root is unreadable \((?:EPERM|EACCES)\) — no files parsed/);
+    assert.match(out, /^Idea2Prototype check — FAIL /m);
+    assert.doesNotMatch(out, /^Idea2Prototype check — PASS /m);
+    assert.match(out, /tests\s+SKIP\s+skipped \(syntax failed\)/);
+    assert.match(out, /boot\s+SKIP\s+skipped \(syntax failed\)/);
+  } finally {
+    setDirListing(project, false);
+  }
+});
+
+// Review of Loop F1 (Cursor Bugbot): an unreadable root fails the syntax step
+// with zero files, and in verify mode (no marker) that zero tripped the
+// "nothing to check" rule — so the verdict added "no Node project found" about
+// a directory that was merely not listable. Only a root that was read and found
+// empty is an empty project.
+test('an unreadable foreign root is not reported as an empty project', async (t) => {
+  const project = await mkdtemp(join(tmpdir(), 'i2p-unreadable-foreign-'));
+  t.after(() => rm(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(project, 'index.mjs'), 'export const ok = true;\n');
+  setDirListing(project, true);
+  try {
+    let denied = false;
+    try { readdirSync(project); } catch { denied = true; }
+    if (!denied) return t.skip('directory listing was not denied — the permission change did not take effect');
+    const res = spawnSync(process.execPath, [SCRIPT, 'verify', '--json'], {
+      cwd: project,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    const verdict = JSON.parse(res.stdout);
+    assert.equal(verdict.status, 'FAIL');
+    assert.match(verdict.steps[0].detail, /project root is unreadable/);
+    assert.deepEqual(verdict.steps.map((s) => s.name), ['syntax', 'tests', 'boot'], 'verify must not add a "project" step');
+  } finally {
+    setDirListing(project, false);
+  }
+});
+
+test('doctor warns on a dead path pin and re-pins to the marker version', async (t) => {
+  const projectDir = await scaffold(t, {});
+  const pkgPath = join(projectDir, 'package.json');
+  const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+  const gone = join(projectDir, 'missing', 'idea2prototype.mjs');
+  pkg.scripts.check = `node "${gone}" check`;
+  await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+  const markerPath = join(projectDir, '.idea2prototype.json');
+  const marker = JSON.parse(await readFile(markerPath, 'utf8'));
+  assert.match(marker.version, /^\d+\.\d+\.\d+$/);
+  const { stdout } = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(stdout, /check-script\s+WARN\s+scripts\.check pins an engine file that no longer exists/);
+  assert.match(stdout, new RegExp(`npx -y @ahmed-3m/idea2prototype@${marker.version.replace(/\./g, '\\.')} check`));
+  assert.match(stdout, /@latest, to upgrade the scaffold's check/);
+
+  marker.version = 'not-a-release';
+  await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n');
+  const running = /const VERSION = '([^']+)'/.exec(await readFile(SCRIPT, 'utf8'))[1];
+  const again = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(again.stdout, new RegExp(`npx -y @ahmed-3m/idea2prototype@${running.replace(/\./g, '\\.')} check`));
+  assert.doesNotMatch(again.stdout, /@not-a-release/);
+  assert.match(again.stdout, /@latest, to upgrade the scaffold's check/);
+});
+
+// Review of Loop F1 (CodeRabbit): the engine pins an absolute path, but a
+// hand-written relative pin (`node ./idea2prototype.mjs check`) is relative to
+// the PROJECT — that is where npm runs scripts. doctor looked for it in its
+// own working directory instead, so `doctor <dir>` judged the wrong file.
+test('doctor resolves a relative engine pin against the project, not the caller', async (t) => {
+  const projectDir = await scaffold(t, {});
+  const pkgPath = join(projectDir, 'package.json');
+  const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+  pkg.scripts.check = 'node ./idea2prototype.mjs check';
+  await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+  const caller = await mkdtemp(join(tmpdir(), 'i2p-caller-'));
+  t.after(() => rm(caller, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+
+  // pinned inside the project, absent from the caller's directory: alive
+  const pin = join(projectDir, 'idea2prototype.mjs');
+  await writeFile(pin, '// a copy of the engine\n');
+  const alive = await i2p(['doctor', projectDir], { cwd: caller });
+  assert.match(alive.stdout, /check-script\s+PASS\s+npm run check pinned \(engine path\)/);
+
+  // present in the caller's directory, gone from the project: dead
+  await rm(pin);
+  await writeFile(join(caller, 'idea2prototype.mjs'), '// unrelated\n');
+  const dead = await i2p(['doctor', projectDir], { cwd: caller });
+  assert.match(dead.stdout, /check-script\s+WARN\s+scripts\.check pins an engine file that no longer exists: "\.\/idea2prototype\.mjs"/);
+});
+
+test('a job type named constructor fails as unregistered', async (t) => {
+  const project = await scaffold(t, { feature: 'worker-jobs' });
+  const probe = [
+    "const { start } = await import('./server.mjs');",
+    'const app = await start(0);',
+    'try {',
+    '  const base = `http://127.0.0.1:${app.port}/api/jobs`;',
+    "  const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'constructor' }) });",
+    '  let now = await res.json();',
+    "  for (let i = 0; i < 100 && now.status === 'queued'; i++) {",
+    '    await new Promise((r) => setTimeout(r, 50));',
+    '    now = (await (await fetch(base)).json()).find((j) => j.id === now.id);',
+    '  }',
+    '  console.log(JSON.stringify({ status: now.status, error: now.error }));',
+    '} finally { await app.close(); }',
+    '',
+  ].join('\n');
+  const { stdout } = await run(process.execPath, ['--input-type=module', '-e', probe], { cwd: project, timeout: 30_000 });
+  const job = JSON.parse(stdout.trim());
+  assert.equal(job.status, 'failed');
+  assert.match(job.error, /no handler registered for "constructor"/);
+});
+
+test('the worker template treats a job type named constructor as unregistered', async (t) => {
+  const project = await scaffold(t, { template: 'worker' });
+  // worker.mjs has no server: drive its queue API directly, with one attempt so
+  // the first failure is terminal.
+  const probe = [
+    "const { start, reset, enqueue, list } = await import('./worker.mjs');",
+    'await reset();',
+    "await enqueue('constructor', { hello: 'world' });",
+    'const run = await start({ maxAttempts: 1 });',
+    'await run.done;',
+    'const [job] = await list();',
+    'console.log(JSON.stringify({ status: job.status, error: job.error }));',
+    '',
+  ].join('\n');
+  const { stdout } = await run(process.execPath, ['--input-type=module', '-e', probe], { cwd: project, timeout: 30_000 });
+  const job = JSON.parse(stdout.trim());
+  assert.equal(job.status, 'failed');
+  assert.match(job.error, /no handler registered for "constructor"/);
+});
+
+// Review of Loop F1 (CodeRabbit): the own-property guard also refused a
+// handler that WAS registered — under the name "__proto__". `HANDLERS[type] =
+// handler` rewires the prototype for that name instead of adding a property,
+// so its jobs failed as unregistered. Registration now defines an own property.
+test('a handler registered under __proto__ runs (worker-jobs feature)', async (t) => {
+  const project = await scaffold(t, { feature: 'worker-jobs' });
+  const probe = [
+    "const { registerHandler } = await import('./jobs.mjs');",
+    "registerHandler('__proto__', async () => ({ ran: true }));",
+    "const { start } = await import('./server.mjs');",
+    'const app = await start(0);',
+    'try {',
+    '  const base = `http://127.0.0.1:${app.port}/api/jobs`;',
+    "  const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: '__proto__' }) });",
+    '  let now = await res.json();',
+    "  for (let i = 0; i < 100 && now.status === 'queued'; i++) {",
+    '    await new Promise((r) => setTimeout(r, 50));',
+    '    now = (await (await fetch(base)).json()).find((j) => j.id === now.id);',
+    '  }',
+    '  console.log(JSON.stringify({ status: now.status, result: now.result, error: now.error }));',
+    '} finally { await app.close(); }',
+    '',
+  ].join('\n');
+  const { stdout } = await run(process.execPath, ['--input-type=module', '-e', probe], { cwd: project, timeout: 30_000 });
+  const job = JSON.parse(stdout.trim());
+  assert.equal(job.status, 'done');
+  assert.deepEqual(job.result, { ran: true });
+});
+
+test('the worker template runs a handler registered under __proto__', async (t) => {
+  const project = await scaffold(t, { template: 'worker' });
+  const probe = [
+    "const { start, reset, enqueue, list, registerHandler } = await import('./worker.mjs');",
+    'await reset();',
+    "registerHandler('__proto__', async () => ({ ran: true }));",
+    "await enqueue('__proto__', { hello: 'world' });",
+    'const run = await start({ maxAttempts: 1 });',
+    'await run.done;',
+    'const [job] = await list();',
+    'console.log(JSON.stringify({ status: job.status, result: job.result, error: job.error }));',
+    '',
+  ].join('\n');
+  const { stdout } = await run(process.execPath, ['--input-type=module', '-e', probe], { cwd: project, timeout: 30_000 });
+  const job = JSON.parse(stdout.trim());
+  assert.equal(job.status, 'done');
+  assert.deepEqual(job.result, { ran: true });
+});
+
+test('doctor warns when .gitignore is missing and passes one that omits data/', async (t) => {
+  const projectDir = await scaffold(t, {});
+  const ignore = join(projectDir, '.gitignore');
+  await rm(ignore);
+  const missing = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(missing.stdout, /gitignore\s+WARN\s+\.gitignore is missing/);
+  assert.match(missing.stdout, /npm pack strips a file named \.gitignore/);
+  await writeFile(ignore, 'node_modules/\n');
+  const present = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(present.stdout, /gitignore\s+PASS\s+\.gitignore present/);
+  assert.doesNotMatch(present.stdout, /gitignore\s+WARN/);
+});
+
+// ---------------------------------------------------------------------------
+// Route contract: a bad route object fails syntax BY NAME and is skipped
+// at startup, so the other routes keep serving.
+// ---------------------------------------------------------------------------
+
+async function checkJson(projectDir) {
+  const err = await i2p(['check', '--json'], { cwd: projectDir }).then(() => null, (e) => e);
+  assert.ok(err, 'check must exit non-zero');
+  return JSON.parse(err.stdout);
+}
+
+function stepNamed(report, name) {
+  const step = report.steps.find((s) => s.name === name);
+  assert.ok(step, `missing step ${name}`);
+  return step;
+}
+
+// Fresh child, cwd = the scaffold. Imports server.mjs, start(0), probes, closes.
+async function serveProbes(projectDir, paths) {
+  const script = [
+    "const { start } = await import('./server.mjs');",
+    'const app = await start(0);',
+    'try {',
+    '  const out = [];',
+    `  for (const path of ${JSON.stringify(paths)}) {`,
+    '    const res = await fetch(`http://127.0.0.1:${app.port}${path}`);',
+    '    const text = await res.text();',
+    '    let body;',
+    '    try { body = JSON.parse(text); } catch { body = text; }',
+    '    out.push({ path, status: res.status, body });',
+    '  }',
+    '  console.log(JSON.stringify(out));',
+    '} finally { await app.close(); }',
+  ].join('\n');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env,
+  });
+  assert.equal(res.status, 0, `probe exited ${res.status}\nstderr: ${res.stderr}\nstdout: ${res.stdout}`);
+  const probes = JSON.parse(res.stdout);
+  return { probes, stderr: res.stderr ?? '' };
+}
+
+function byPath(probes) {
+  return Object.fromEntries(probes.map((p) => [p.path, p]));
+}
+
+function stderrLines(stderr) {
+  return stderr.split(/\r?\n/).filter((line) => line.trim() !== '');
+}
+
+// REGRESSION: a route with no path string. check names the file; the server
+// still serves health and todos.
+test('route contract: missing path fails syntax by name and the other routes still serve', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
+  await writeFile(
+    join(projectDir, 'routes', 'bad.mjs'),
+    'export default { methods: { GET: async () => [200, { bad: true }] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/bad.mjs');
+  assert.ok(syntax.notes.includes('routes/bad.mjs: skipped — route object has no path string'));
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health', '/api/todos', '/api/nope']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].status, 200);
+  assert.equal(got['/api/todos'].status, 200);
+  assert.equal(got['/api/nope'].status, 404);
+  assert.deepEqual(
+    stderrLines(stderr).filter((line) => line.startsWith('routes/')),
+    ['routes/bad.mjs: skipped — route object has no path string'],
+  );
+});
+
+// REGRESSION: a route file that throws at import. The server starts anyway.
+test('route contract: a throwing route file fails syntax by name and the server still starts', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
+  await writeFile(join(projectDir, 'routes', 'broken.mjs'), "throw new Error('boom at import');\n");
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/broken.mjs');
+  assert.deepEqual(syntax.notes, ['routes/broken.mjs: import failed: boom at import']);
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health', '/api/todos']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].status, 200);
+  assert.equal(got['/api/todos'].status, 200);
+  assert.deepEqual(stderrLines(stderr), ['routes/broken.mjs: skipped — import failed: boom at import']);
+});
+
+// REGRESSION: rules 4, 6 and 7. A non-function handler drops the WHOLE route.
+test('route contract: non-object, missing methods, and non-function handler are each named and skipped', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'a-object.mjs'), "export default 'not a route';\n");
+  await writeFile(join(projectDir, 'routes', 'b-no-methods.mjs'), "export default { path: '/api/y' };\n");
+  await writeFile(
+    join(projectDir, 'routes', 'c-handler.mjs'),
+    "export default { path: '/api/z', methods: { GET: async () => [200, { z: 1 }], POST: 'nope' } };\n",
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/a-object.mjs, routes/b-no-methods.mjs, routes/c-handler.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/a-object.mjs: skipped — route is not an object',
+    'routes/b-no-methods.mjs: skipped — methods is not an object',
+    'routes/c-handler.mjs: skipped — POST handler is not a function',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/z']);
+  assert.equal(byPath(probes)['/api/z'].status, 404);
+});
+
+// REGRESSION: "/api/dup" and "api/dup" share matchRoute's key. The later file
+// is the defect; the first declaration still serves, and the loader is silent.
+test('route contract: duplicate paths fail syntax and the first declaration serves', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-dup.mjs'),
+    "export default { path: '/api/dup', methods: { GET: async () => [200, { who: 'a-dup' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'b-dup.mjs'),
+    "export default { path: 'api/dup', methods: { GET: async () => [200, { who: 'b-dup' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/a-dup.mjs, routes/b-dup.mjs');
+  assert.deepEqual(syntax.notes, ['routes/a-dup.mjs and routes/b-dup.mjs both declare "/api/dup"']);
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/dup']);
+  assert.deepEqual(byPath(probes)['/api/dup'].body, { who: 'a-dup' });
+  assert.equal(stderr.trim(), '');
+});
+
+// REGRESSION: the matcher reads every ":name" segment as one wildcard, so
+// "/api/users/:id" and "/api/users/:name" compete for the same requests and
+// the later file can never answer. check used to PASS both.
+test('route contract: paths that differ only in a parameter name are one route to the server — the shadowed file is named', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-id.mjs'),
+    "export default { path: '/api/users/:id', methods: { GET: async () => [200, { who: 'id' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'b-name.mjs'),
+    "export default { path: '/api/users/:name', methods: { GET: async () => [200, { who: 'name' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/b-name.mjs, routes/a-id.mjs');
+  assert.deepEqual(syntax.notes, ['routes/b-name.mjs is shadowed by routes/a-id.mjs: "/api/users/:name" matches the same requests as "/api/users/:id"']);
+
+  const { probes } = await serveProbes(projectDir, ['/api/users/42']);
+  assert.deepEqual(byPath(probes)['/api/users/42'].body, { who: 'id' });
+});
+
+// REGRESSION: the lint imports project code into the engine's own process, and
+// stdout is the report. A route file that prints while loading used to make
+// `check --json` unparseable — in the very case the lint exists for.
+test('route contract: a route file that prints at import cannot break check --json', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-chatty.mjs'),
+    [
+      "console.log('chatty route: loading');",
+      "export default { path: '/api/chatty', methods: { GET: async () => [200, { chatty: true }] } };",
+      '',
+    ].join('\n'),
+  );
+  await writeFile(join(projectDir, 'routes', 'b-bad.mjs'), 'export default { methods: { GET: async () => [200, {}] } };\n');
+  const err = await i2p(['check', '--json'], { cwd: projectDir }).then(() => null, (e) => e);
+  assert.ok(err, 'check must exit non-zero');
+  const syntax = stepNamed(JSON.parse(err.stdout), 'syntax'); // JSON.parse throws on a corrupted stdout
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/b-bad.mjs');
+  assert.match(err.stderr, /chatty route: loading/);
+});
+
+// PIN: a module with only named exports is a helper. check PASSes — today's
+// behaviour, and this passes on the unmodified code too.
+test('route contract: a named-export helper still passes check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'helper.mjs'), 'export function help() { return 1; }\n');
+  const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(stdout).status, 'PASS');
+});
+
+// REGRESSION: doctor names a helper with no default export. A scaffold whose
+// route files all default-export passes route-exports (a bare `new` has no
+// routes/*.mjs, so that case is 'no route files').
+test('route contract: doctor warns when a route file has no default export', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'helper.mjs'), 'export function help() { return 1; }\n');
+  const doc = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout);
+  assert.equal(doc.status, 'WARN');
+  const check = doc.checks.find((c) => c.name === 'route-exports');
+  assert.ok(check, 'route-exports check missing');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/helper.mjs has no default export');
+  assert.deepEqual(check.notes, ['a module with only named exports is a helper the loader skips']);
+
+  const clean = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
+  const cleanDoc = JSON.parse((await i2p(['doctor', '--json'], { cwd: clean })).stdout);
+  const cleanCheck = cleanDoc.checks.find((c) => c.name === 'route-exports');
+  assert.equal(cleanCheck.status, 'pass');
+  assert.equal(cleanCheck.detail, 'every route file has a default export');
+
+  const bare = await scaffold(t, {});
+  const bareDoc = JSON.parse((await i2p(['doctor', '--json'], { cwd: bare })).stdout);
+  const bareCheck = bareDoc.checks.find((c) => c.name === 'route-exports');
+  assert.equal(bareCheck.status, 'pass');
+  assert.equal(bareCheck.detail, 'no route files');
+});
+
+// REGRESSION: the api loader is separate code. Same missing-path case, and
+// GET / lists routes without the bad object.
+test('route contract: the api server skips a routeless object and keeps serving', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { template: 'api', feature: 'api-crud', resource: 'todos' });
+  await writeFile(
+    join(projectDir, 'routes', 'bad.mjs'),
+    'export default { methods: { GET: async () => [200, { bad: true }] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/bad.mjs');
+  assert.ok(syntax.notes.includes('routes/bad.mjs: skipped — route object has no path string'));
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health', '/api/todos', '/']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].status, 200);
+  assert.equal(got['/api/todos'].status, 200);
+  assert.equal(got['/'].status, 200);
+  assert.deepEqual(got['/'].body.routes, ['/api/health', '/api/todos', '/api/todos/:id']);
+  assert.deepEqual(
+    stderrLines(stderr).filter((line) => line.startsWith('routes/')),
+    ['routes/bad.mjs: skipped — route object has no path string'],
+  );
+});
+
+// PIN: a project without a marker is not judged against the route contract.
+// Passes on the unmodified code too.
+test('route contract: verify ignores route shape when the project has no marker', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-nomarker-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'ok.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
+  await mkdir(join(dir, 'routes'));
+  await writeFile(join(dir, 'routes', 'odd.mjs'), "export default 'not a route';\n");
+  const { stdout } = await i2p(['verify', '--json'], { cwd: dir });
+  const syntax = JSON.parse(stdout).steps.find((s) => s.name === 'syntax');
+  assert.equal(syntax.status, 'pass');
+});
+
+// PIN: only the server templates load routes/*.mjs. In a cli, worker or
+// library project such a folder is the project's own — check must not judge
+// it against the route contract, and doctor has nothing to look for there.
+// On the unmodified code check passes too (there was no lint); the doctor
+// half needs the route-exports check this commit adds.
+test('route contract: a template without a route loader is not judged — its own routes/ folder passes check', { timeout: 180_000 }, async (t) => {
+  for (const template of ['cli', 'worker', 'library']) {
+    const projectDir = await scaffold(t, { template });
+    await mkdir(join(projectDir, 'routes'));
+    await writeFile(join(projectDir, 'routes', 'mine.mjs'), 'export const table = {};\n');
+    const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+    const report = JSON.parse(stdout);
+    assert.equal(report.status, 'PASS', `${template}: ${JSON.stringify(report.steps.find((s) => s.name === 'syntax'))}`);
+    const check = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout).checks.find((c) => c.name === 'route-exports');
+    assert.equal(check.status, 'pass', `${template}: ${JSON.stringify(check)}`);
+    assert.equal(check.detail, 'no route loader in this template');
+  }
+});
+
+// PIN: valid shapes stay green — array export, no leading slash, empty methods.
+// Passes on the unmodified code too.
+test('route contract: empty methods and a path without a leading slash still pass check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'shapes.mjs'),
+    [
+      'export default [',
+      "  { path: 'no-leading-slash', methods: {} },",
+      "  { path: '/api/fine', methods: { GET: async () => [200, { fine: true }] } },",
+      '];',
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(stdout).status, 'PASS');
+});
+
+// REGRESSION: a parse failure keeps its own detail. Notes are capped at 3,
+// parse failure first, and the broken file is not imported.
+test('route contract: a parse failure keeps its detail and route notes stay capped at 3', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'syntax.mjs'), 'export default {\n');
+  await writeFile(
+    join(projectDir, 'routes', 'a-array-methods.mjs'),
+    "export default { path: '/api/a', methods: [] };\n",
+  );
+  await writeFile(join(projectDir, 'routes', 'b-no-methods.mjs'), "export default { path: '/api/b' };\n");
+  await writeFile(
+    join(projectDir, 'routes', 'c-bad.mjs'),
+    'export default { methods: { GET: async () => [200, {}] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.match(syntax.detail, /^1\/\d+ files invalid$/);
+  assert.equal(syntax.notes.length, 3);
+  assert.match(syntax.notes[0], /syntax\.mjs/);
+  assert.doesNotMatch(syntax.notes[0], /import failed/);
+  assert.equal(syntax.notes[1], 'routes/a-array-methods.mjs: skipped — methods is not an object');
+  assert.equal(syntax.notes[2], 'routes/b-no-methods.mjs: skipped — methods is not an object');
+  assert.ok(!syntax.notes.some((note) => /syntax\.mjs: import failed/.test(note)));
+});
+
+// Review of Loop G1 (CodeRabbit Major): a route accessor that throws inside
+// routeDefect (e.g. `get GET()`) escaped the import-only catch in both servers
+// and in check. Both servers must skip it and keep serving; check must report
+// the filename in a valid JSON verdict.
+test('route contract: a throwing getter during validation fails check by name and both servers skip it', { timeout: 180_000 }, async (t) => {
+  for (const template of ['web', 'api']) {
+    const projectDir = await scaffold(t, { template });
+    await mkdir(join(projectDir, 'routes'), { recursive: true });
+    await writeFile(
+      join(projectDir, 'routes', 'bad-getter.mjs'),
+      "export default { path: '/api/bad', methods: { get GET() { throw new Error('missing configuration'); } } };\n",
+    );
+    await writeFile(
+      join(projectDir, 'routes', 'good.mjs'),
+      "export default { path: '/api/good', methods: { GET: async () => [200, { ok: true }] } };\n",
+    );
+    const report = await checkJson(projectDir);
+    const syntax = stepNamed(report, 'syntax');
+    assert.equal(syntax.status, 'fail', template);
+    assert.equal(syntax.detail, 'route contract: routes/bad-getter.mjs', template);
+    assert.match(syntax.notes[0], /routes\/bad-getter\.mjs: skipped — .*missing configuration/, template);
+
+    const { port, stop } = await bootServer(t, projectDir);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/good`);
+      assert.equal(res.status, 200, template);
+      assert.deepEqual(await res.json(), { ok: true }, template);
+    } finally {
+      await stop();
+    }
+  }
+});
+
+// Review of Loop G1 (CodeRabbit): `export default false` or `export default null`
+// has a default binding and must be rejected as not an object rather than
+// treated like a named-export helper.
+test('route contract: falsy default exports fail check and are skipped by the server', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(join(projectDir, 'routes', 'falsy.mjs'), 'export default false;\n');
+  await writeFile(join(projectDir, 'routes', 'nullish.mjs'), 'export default null;\n');
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/falsy.mjs, routes/nullish.mjs');
+  assert.equal(syntax.notes[0], 'routes/falsy.mjs: skipped — route is not an object');
+  assert.equal(syntax.notes[1], 'routes/nullish.mjs: skipped — route is not an object');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health']);
+  assert.equal(byPath(probes)['/api/health'].status, 200);
+  assert.match(stderr, /routes\/falsy\.mjs: skipped — route is not an object/);
+  assert.match(stderr, /routes\/nullish\.mjs: skipped — route is not an object/);
+});
+
+// Review of Loop G1 (CodeRabbit): routeContractDetail scraped filenames with
+// /routes\/[^\s/:]+\.mjs/g, dropping filenames that contain spaces.
+test('route contract: filenames with spaces stay complete in the headline', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'old route.mjs'),
+    'export default { methods: { GET: async () => [200, {}] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/old route.mjs');
+});
+
+// Review of Loop G1 (CodeRabbit): monkey-patching process.stdout.write without
+// invoking the completion callback stalled routes that await a write callback.
+test('route contract: a route that awaits stdout.write callback still passes check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'cb.mjs'),
+    [
+      "await new Promise((resolve) => process.stdout.write('loaded\\n', resolve));",
+      "export default { path: '/api/cb', methods: { GET: async () => [200, { ok: true }] } };",
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check'], { cwd: projectDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  // Review of Loop G1b (CodeRabbit Major): boot also imports routes in-process,
+  // so check --json must keep route stdout off stdout and stay valid JSON.
+  const { stdout: jsonOut } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(jsonOut).status, 'PASS');
+});
+
+// Review of Loop G1 (CodeRabbit Major): a route that blocks synchronously at
+// import stalled an in-process import forever so check --json never returned a
+// verdict. Evaluating routes in a child process lets check kill it on deadline
+// and report the active route file.
+test('route contract: a route that blocks synchronously at import times out cleanly and names the file', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'loop.mjs'),
+    "while (true) {}\nexport default { path: '/api/loop', methods: { GET: async () => [200, {}] } };\n",
+  );
+  const res = spawnSync(process.execPath, [SCRIPT, 'check', '--json'], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 25_000,
+  });
+  assert.ifError(res.error);
+  const report = JSON.parse(res.stdout);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(report.status, 'FAIL');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/loop.mjs');
+  assert.match(syntax.notes[0], /routes\/loop\.mjs: import timed out/);
+});
+
+// Review of Loop G1 (CodeRabbit): doctor's static default-export check counted
+// commented-out and string-literal `export default` as real default exports.
+test('route contract: doctor ignores commented-out and string-literal default exports', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'helper.mjs'),
+    [
+      "// export default { path: '/api/nope', methods: {} };",
+      "/* export default { path: '/api/nope2', methods: {} }; */",
+      "export const doc = 'export default route';",
+      'export function helper() { return 1; }',
+      '',
+    ].join('\n'),
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'regex.mjs'),
+    "const re = /'/;\nexport default { path: '/api/re', methods: { GET: async () => [200, { ok: re.test(\"'\") }] } };\n",
+  );
+  const check = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout)
+    .checks.find((c) => c.name === 'route-exports');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/helper.mjs has no default export');
+});
+
+// Review of Loop G1b/G1c (Bugbot High + Medium, CodeRabbit): a route that traps
+// SIGTERM and stalls must still be killed via SIGKILL on the 15s deadline,
+// earlier route findings must not be lost when a later route times out, and
+// the terminal timeout reason stays within the 3-note cap even after 3 prior
+// findings. The fixture also sets a 35s self-exit deadline so a regressed run
+// cannot leave a stray process on POSIX.
+test('route contract: a SIGTERM-ignoring hang is killed by SIGKILL and earlier findings survive timeout', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'a-bad.mjs'),
+    'export default { methods: { GET: async () => [200, {}] } };\n',
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'b-bad.mjs'),
+    "export default { path: '/api/b', methods: [] };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'c-bad.mjs'),
+    "export default { path: '/api/c' };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'z-sigterm.mjs'),
+    "process.on('SIGTERM', () => {});\nsetTimeout(() => process.exit(0), 35_000);\nawait new Promise(() => {});\nexport default { path: '/api/z', methods: { GET: async () => [200, {}] } };\n",
+  );
+  const res = spawnSync(process.execPath, [SCRIPT, 'check', '--json'], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 25_000,
+  });
+  assert.ifError(res.error);
+  const report = JSON.parse(res.stdout);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(report.status, 'FAIL');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/a-bad.mjs, routes/b-bad.mjs, routes/c-bad.mjs, routes/z-sigterm.mjs');
+  assert.equal(syntax.notes.length, 3);
+  assert.equal(syntax.notes[0], 'routes/a-bad.mjs: skipped — route object has no path string');
+  assert.equal(syntax.notes[1], 'routes/b-bad.mjs: skipped — methods is not an object');
+  assert.equal(syntax.notes[2], 'routes/z-sigterm.mjs: import timed out (combined route imports exceeded 15s)');
+});
+
+// Review of Loop G1b/G1c (Bugbot Low, CodeRabbit): regex literals containing /*
+// or // (such as /\/*/ or /https?:\/\//) must not open fake comments that hide
+// export default, a division expression with an identifier named `of` must not
+// start a regex, and a real block comment after division is still stripped.
+test('route contract: doctor handles regex literals containing /* or // before export default', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'regex-comment.mjs'),
+    [
+      'const re = /\\/*/;',
+      'const url = /https?:\\/\\//;',
+      'const cls = /[/*]/;',
+      'const of = 10;',
+      "const ratio = of / 2; export default { path: '/api/re', methods: { GET: async () => [200, { ok: ratio === 5 && re.test('/') && url.test('http://x') && cls.test('*') }] } };",
+      '',
+    ].join('\n'),
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'div-comment.mjs'),
+    [
+      'export const ratio = 10 / 2;',
+      "/* export default { path: '/api/nope', methods: {} }; */",
+      '',
+    ].join('\n'),
+  );
+  const check = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout)
+    .checks.find((c) => c.name === 'route-exports');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/div-comment.mjs has no default export');
+});
+
+// Review of Loop G1c (CodeRabbit): when boot forwards process.stdout.write to
+// stderr, a large write that triggers backpressure must still emit `drain` on
+// process.stdout instead of hanging until the server-start timeout.
+test('route contract: a route that awaits stdout drain after a large write still passes check --json', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'drain.mjs'),
+    [
+      'process.stderr.cork();',
+      'setImmediate(() => process.stderr.uncork());',
+      "const big = 'x'.repeat(32 * 1024) + '\\n';",
+      'if (!process.stdout.write(big)) {',
+      "  await new Promise((resolve) => process.stdout.once('drain', resolve));",
+      '}',
+      "export default { path: '/api/drain', methods: { GET: async () => [200, { ok: true }] } };",
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(stdout).status, 'PASS');
 });

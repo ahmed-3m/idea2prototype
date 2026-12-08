@@ -2,7 +2,7 @@
 
 Idea2Prototype prototype (worker template).
 
-- Run demo: `npm start` (or `node worker.mjs`)
+- Run demo: `npm start` (or `node worker.mjs`). `npm start` runs the demo and replaces `data/jobs.json`.
 - Verify: `npm run check`
 - Spec: see `PROTOTYPE.md`
 
