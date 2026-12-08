@@ -53,12 +53,18 @@ function checkSchema(schema) {
     if (typeof tag !== 'string' || (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'array')) {
       // JSON.stringify itself throws on a BigInt or circular tag, and that
       // TypeError would mask this diagnostic — fall back to String() so the
-      // field and the supported tags always reach the error.
+      // field and the supported tags always reach the error. A null-prototype
+      // tag has no toPrimitive, so String() can throw too; the fixed
+      // placeholder keeps the field and tags in the error in every case.
       let shown;
       try {
         shown = JSON.stringify(tag);
       } catch {
-        shown = String(tag);
+        try {
+          shown = String(tag);
+        } catch {
+          shown = 'an unrepresentable value';
+        }
       }
       throw new Error(
         `invalid validation schema: field "${key}" has tag ${shown} — use one of string, number, boolean, array, optionally ending in "?"`,

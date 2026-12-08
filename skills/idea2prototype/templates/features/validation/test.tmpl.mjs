@@ -157,6 +157,14 @@ test('validate(): a bad schema throws, naming the field and the four tags', () =
     () => validate({ count: 1 }, { count: 1n }),
     { message: `invalid validation schema: field "count" has tag 1 — ${tags}` },
   );
+  // A circular tag with a null prototype breaks both JSON.stringify and
+  // String() — the schema error still names the field, via the placeholder.
+  const unrepresentable = Object.create(null);
+  unrepresentable.self = unrepresentable;
+  assert.throws(
+    () => validate({ count: 1 }, { count: unrepresentable }),
+    { message: `invalid validation schema: field "count" has tag an unrepresentable value — ${tags}` },
+  );
   for (const schema of [null, []]) {
     assert.throws(
       () => validate({ count: 1 }, schema),
@@ -174,6 +182,13 @@ test('validated(): a bad schema throws when the wrapper is created', () => {
   assert.throws(
     () => validated({ count: 1n }),
     { message: 'invalid validation schema: field "count" has tag 1 — use one of string, number, boolean, array, optionally ending in "?"' },
+  );
+  // Same pin for a tag neither JSON.stringify nor String() can render.
+  const unrepresentable = Object.create(null);
+  unrepresentable.self = unrepresentable;
+  assert.throws(
+    () => validated({ count: unrepresentable }),
+    { message: 'invalid validation schema: field "count" has tag an unrepresentable value — use one of string, number, boolean, array, optionally ending in "?"' },
   );
   const wrapped = validated({ count: 'number?' });
   assert.equal(typeof wrapped, 'function');
