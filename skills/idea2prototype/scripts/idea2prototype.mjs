@@ -371,6 +371,23 @@ function lockMaxAgeMs() {
   return Math.max(LOCK_MAX_AGE_FLOOR_MS, spawnBudgetCap(intendedTimeoutMs()) + 10 * 60_000);
 }
 
+async function writeExclusive(path, data) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await writeFile(path, data, { flag: 'wx' });
+      return;
+    } catch (err) {
+      // Windows: recreating a file another process just unlinked or still has
+      // open fails transiently with delete-pending EPERM/EACCES/EBUSY.
+      if (['EPERM', 'EACCES', 'EBUSY'].includes(err?.code) && attempt < 25) {
+        await new Promise((r) => setTimeout(r, 20));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function writeLockMeta(lockPath, maxAgeMs) {
   const metaPath = `${lockPath}.meta`;
   try {
@@ -378,14 +395,14 @@ async function writeLockMeta(lockPath, maxAgeMs) {
     if (!st.isFile()) return false;
     const payload = JSON.stringify({ pid: process.pid, dev: String(st.dev), ino: String(st.ino), maxAgeMs });
     try {
-      await writeFile(metaPath, payload, { flag: 'wx', mode: 0o600 });
+      await writeExclusive(metaPath, payload);
       return true;
     } catch (err) {
       if (err?.code !== 'EEXIST') return false;
       const mst = await lstat(metaPath, { bigint: true });
       if (!mst.isFile() || mst.uid !== st.uid) return false;
       await unlink(metaPath);
-      await writeFile(metaPath, payload, { flag: 'wx', mode: 0o600 });
+      await writeExclusive(metaPath, payload);
       return true;
     }
   } catch {

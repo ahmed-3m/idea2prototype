@@ -2060,6 +2060,8 @@ test('lock meta sidecar replaces a stale regular file and tolerates a non-file o
   }
   assert.ok(existsSync(readyFile), `holder never reached test: ${holderErr}`);
   const st = await stat(lockPath, { bigint: true });
+  const metaSt = await lstat(metaPath, { bigint: true });
+  assert.equal(metaSt.mode & 0o444n, st.mode & 0o444n, 'lock meta sidecar must match lock readability across users');
   const freshMeta = JSON.parse(await readFile(metaPath, 'utf8'));
   assert.equal(freshMeta.pid, holder.pid);
   assert.equal(freshMeta.dev, String(st.dev));
