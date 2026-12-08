@@ -52,10 +52,16 @@ async function loadApiRoutes() {
       console.error(`routes/${file}: skipped — import failed: ${String(err?.message ?? err)}`);
       continue;
     }
+    if (!Object.hasOwn(mod, 'default')) continue;
     const defs = mod.default;
-    if (!defs) continue;
     for (const route of Array.isArray(defs) ? defs : [defs]) {
-      const defect = routeDefect(route);
+      let defect;
+      try {
+        defect = routeDefect(route);
+      } catch (err) {
+        console.error(`routes/${file}: skipped — ${String(err?.message ?? err)}`);
+        continue;
+      }
       if (defect) {
         console.error(`routes/${file}: skipped — ${defect}`);
         continue;

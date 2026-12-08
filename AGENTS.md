@@ -16,7 +16,7 @@ Guidance for coding agents working on THIS repository.
 2. **Every template must pass check on a clean scaffold** — the engine suite enforces this; run it before claiming done: `node --test tests/engine.test.mjs`.
 3. **No destructive operations.** `new` refuses non-empty dirs; nothing deletes user files.
 4. Templates are exemplars: agents read them to learn the route contract. Keep them clean and commented.
-5. Route contract: `routes/*.mjs` default-export route objects `{ path, methods }`; handlers get `ctx = { url, params, req, res, body, rawBody }` and return `[status, payload, headers?]`; Buffer payloads send raw. `check` fails its syntax step on a route object that breaks the contract and names the file; the servers skip such an object and keep serving the other routes.
+5. Route contract (checked by `check` on `web` and `api` projects only — `cli`, `worker`, and `library` are not judged): `routes/*.mjs` default-export route objects `{ path, methods }`; handlers get `ctx = { url, params, req, res }` (plus `body` on non-empty JSON `POST`/`PUT`/`PATCH`, or `rawBody` on `multipart/form-data` — neither on `GET`) and return `[status, payload, headers?]`; Buffer payloads send raw. `check` fails its syntax step on a route object that breaks the contract and names the file; the servers skip such an object and keep serving the other routes.
 
 ## Windows pitfalls we already fixed (do not regress)
 

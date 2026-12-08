@@ -3222,3 +3222,139 @@ test('route contract: a parse failure keeps its detail and route notes stay capp
   assert.equal(syntax.notes[2], 'routes/b-no-methods.mjs: skipped — methods is not an object');
   assert.ok(!syntax.notes.some((note) => /syntax\.mjs: import failed/.test(note)));
 });
+
+// Review of Loop G1 (CodeRabbit Major): a route accessor that throws inside
+// routeDefect (e.g. `get GET()`) escaped the import-only catch in both servers
+// and in check. Both servers must skip it and keep serving; check must report
+// the filename in a valid JSON verdict.
+test('route contract: a throwing getter during validation fails check by name and both servers skip it', { timeout: 180_000 }, async (t) => {
+  for (const template of ['web', 'api']) {
+    const projectDir = await scaffold(t, { template });
+    await mkdir(join(projectDir, 'routes'), { recursive: true });
+    await writeFile(
+      join(projectDir, 'routes', 'bad-getter.mjs'),
+      "export default { path: '/api/bad', methods: { get GET() { throw new Error('missing configuration'); } } };\n",
+    );
+    await writeFile(
+      join(projectDir, 'routes', 'good.mjs'),
+      "export default { path: '/api/good', methods: { GET: async () => [200, { ok: true }] } };\n",
+    );
+    const report = await checkJson(projectDir);
+    const syntax = stepNamed(report, 'syntax');
+    assert.equal(syntax.status, 'fail', template);
+    assert.equal(syntax.detail, 'route contract: routes/bad-getter.mjs', template);
+    assert.match(syntax.notes[0], /routes\/bad-getter\.mjs: skipped — .*missing configuration/, template);
+
+    const { port, stop } = await bootServer(t, projectDir);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/good`);
+      assert.equal(res.status, 200, template);
+      assert.deepEqual(await res.json(), { ok: true }, template);
+    } finally {
+      await stop();
+    }
+  }
+});
+
+// Review of Loop G1 (CodeRabbit): `export default false` or `export default null`
+// has a default binding and must be rejected as not an object rather than
+// treated like a named-export helper.
+test('route contract: falsy default exports fail check and are skipped by the server', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(join(projectDir, 'routes', 'falsy.mjs'), 'export default false;\n');
+  await writeFile(join(projectDir, 'routes', 'nullish.mjs'), 'export default null;\n');
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/falsy.mjs, routes/nullish.mjs');
+  assert.equal(syntax.notes[0], 'routes/falsy.mjs: skipped — route is not an object');
+  assert.equal(syntax.notes[1], 'routes/nullish.mjs: skipped — route is not an object');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health']);
+  assert.equal(byPath(probes)['/api/health'].status, 200);
+  assert.match(stderr, /routes\/falsy\.mjs: skipped — route is not an object/);
+  assert.match(stderr, /routes\/nullish\.mjs: skipped — route is not an object/);
+});
+
+// Review of Loop G1 (CodeRabbit): routeContractDetail scraped filenames with
+// /routes\/[^\s/:]+\.mjs/g, dropping filenames that contain spaces.
+test('route contract: filenames with spaces stay complete in the headline', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'old route.mjs'),
+    'export default { methods: { GET: async () => [200, {}] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/old route.mjs');
+});
+
+// Review of Loop G1 (CodeRabbit): monkey-patching process.stdout.write without
+// invoking the completion callback stalled routes that await a write callback.
+test('route contract: a route that awaits stdout.write callback still passes check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'cb.mjs'),
+    [
+      "await new Promise((resolve) => process.stdout.write('loaded\\n', resolve));",
+      "export default { path: '/api/cb', methods: { GET: async () => [200, { ok: true }] } };",
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check'], { cwd: projectDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+});
+
+// Review of Loop G1 (CodeRabbit Major): a route that blocks synchronously at
+// import stalled an in-process import forever so check --json never returned a
+// verdict. Evaluating routes in a child process lets check kill it on deadline
+// and report the active route file.
+test('route contract: a route that blocks synchronously at import times out cleanly and names the file', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'loop.mjs'),
+    "while (true) {}\nexport default { path: '/api/loop', methods: { GET: async () => [200, {}] } };\n",
+  );
+  const res = spawnSync(process.execPath, [SCRIPT, 'check', '--json'], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 25_000,
+  });
+  assert.ifError(res.error);
+  const report = JSON.parse(res.stdout);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(report.status, 'FAIL');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/loop.mjs');
+  assert.match(syntax.notes[0], /routes\/loop\.mjs: import timed out/);
+});
+
+// Review of Loop G1 (CodeRabbit): doctor's static default-export check counted
+// commented-out and string-literal `export default` as real default exports.
+test('route contract: doctor ignores commented-out and string-literal default exports', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'helper.mjs'),
+    [
+      "// export default { path: '/api/nope', methods: {} };",
+      "/* export default { path: '/api/nope2', methods: {} }; */",
+      "export const doc = 'export default route';",
+      'export function helper() { return 1; }',
+      '',
+    ].join('\n'),
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'regex.mjs'),
+    "const re = /'/;\nexport default { path: '/api/re', methods: { GET: async () => [200, { ok: re.test(\"'\") }] } };\n",
+  );
+  const check = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout)
+    .checks.find((c) => c.name === 'route-exports');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/helper.mjs has no default export');
+});

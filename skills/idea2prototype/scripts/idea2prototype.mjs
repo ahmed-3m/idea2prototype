@@ -702,6 +702,49 @@ async function checkRoutesVsManifest(projectDir, marker) {
 // the project's own and is not judged against the route contract.
 const hasRouteLoader = (marker) => marker?.template === 'web' || marker?.template === 'api';
 
+// Strip comments and string literals before scanning for static `export default`
+// so commented-out or quoted examples are not mistaken for real exports.
+// Single/double quotes stop at an unescaped newline so a quote inside a regex
+// literal (e.g. /'/) can never swallow a real `export default` on a later line.
+function stripJsCommentsAndStrings(src) {
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+      if (i < src.length) out += '\n';
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      i++; // skip closing '/'
+      out += ' ';
+    } else if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i++;
+      while (i < src.length && src[i] !== quote && src[i] !== '\n') {
+        if (src[i] === '\\') i++;
+        i++;
+      }
+      out += src[i] === '\n' ? '\n' : ' ';
+    } else if (ch === '`') {
+      i++;
+      while (i < src.length && src[i] !== '`') {
+        if (src[i] === '\\') i++;
+        else if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      out += ' ';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 // Static, like every other doctor check: a default export is text, not an
 // import. A module with only named exports is a helper the loader skips.
 async function checkRouteExports(projectDir, marker) {
@@ -723,7 +766,8 @@ async function checkRouteExports(projectDir, marker) {
       missing.push(file);
       continue;
     }
-    const hasDefault = /\bexport\s+default\b/.test(text) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(text);
+    const stripped = stripJsCommentsAndStrings(text);
+    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped);
     if (!hasDefault) missing.push(file);
   }
   if (!missing.length) {
@@ -817,93 +861,120 @@ function routeDefect(route) {
   return null;
 }
 
-// Files a route-contract note names, first-seen order, no duplicates.
-function routeContractDetail(notes) {
-  const named = [];
-  const seen = new Set();
-  for (const note of notes) {
-    for (const match of note.matchAll(/routes\/[^\s/:]+\.mjs/g)) {
-      if (seen.has(match[0])) continue;
-      seen.add(match[0]);
-      named.push(match[0]);
-    }
-  }
-  return `route contract: ${named.join(', ')}`;
-}
-
-// Import project code in THIS process without letting it write into the
-// report: stdout is the verdict (JSON for --json), so whatever the module
-// prints while loading goes to stderr once the import settles.
-async function importQuietly(url) {
-  const write = process.stdout.write;
-  let printed = '';
-  process.stdout.write = (chunk) => {
-    printed += String(chunk);
-    return true;
-  };
-  try {
-    return await withTimeout(import(url), 15_000, 'route import');
-  } finally {
-    process.stdout.write = write;
-    if (printed) process.stderr.write(printed);
-  }
-}
-
-// Import the way the loader does (chdir, then a file URL of cwd) so boot's
-// later import shares the module instance. A file that already failed
-// node --check is not imported again — its parse failure is the report.
-async function routeContractNotes(projectDir, parseFailed) {
+// Evaluate routes/*.mjs in a short-lived child process so check can kill a
+// route that blocks synchronously at import, route stdout never touches
+// check --json (even on timeout or callback-based writes), and the parent's
+// module cache stays clean. Files that already failed node --check are skipped.
+async function routeContractCheck(projectDir, parseFailed) {
   let names;
   try {
     names = (await readdir(join(projectDir, 'routes'))).filter((f) => f.endsWith('.mjs')).sort();
   } catch {
-    return [];
+    return { notes: [], files: [] };
   }
   names = names.filter((f) => !parseFailed.has(f));
-  if (!names.length) return [];
-  const notes = [];
-  const seen = new Map();
-  const previousCwd = process.cwd();
-  process.chdir(projectDir);
+  if (!names.length) return { notes: [], files: [] };
+
+  const marker = `__I2P_ROUTES_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+  const script = `
+import { writeSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const marker = ${JSON.stringify(marker)};
+const names = ${JSON.stringify(names)};
+${routeDefect.toString()}
+const notes = [];
+const files = [];
+const seenFiles = new Set();
+const addFile = (f) => {
+  const label = 'routes/' + f;
+  if (!seenFiles.has(label)) {
+    seenFiles.add(label);
+    files.push(label);
+  }
+};
+const seen = new Map();
+for (const file of names) {
+  writeSync(2, '\\n' + marker + ':START:' + JSON.stringify(file) + '\\n');
+  let mod;
   try {
-    for (const file of names) {
-      let mod;
-      try {
-        mod = await importQuietly(pathToFileURL(join(process.cwd(), 'routes', file)).href);
-      } catch (err) {
-        notes.push(`routes/${file}: import failed: ${String(err?.message ?? err)}`);
+    mod = await import(pathToFileURL(join(process.cwd(), 'routes', file)).href);
+  } catch (err) {
+    addFile(file);
+    notes.push('routes/' + file + ': import failed: ' + String(err?.message ?? err));
+    continue;
+  }
+  if (!Object.hasOwn(mod, 'default')) continue;
+  const defs = mod.default;
+  for (const route of Array.isArray(defs) ? defs : [defs]) {
+    try {
+      const defect = routeDefect(route);
+      if (defect) {
+        addFile(file);
+        notes.push('routes/' + file + ': skipped — ' + defect);
         continue;
       }
-      const defs = mod.default;
-      if (!defs) continue;
-      for (const route of Array.isArray(defs) ? defs : [defs]) {
-        const defect = routeDefect(route);
-        if (defect) {
-          notes.push(`routes/${file}: skipped — ${defect}`);
-          continue;
+      // matchRoute reads every ":name" segment as one wildcard, so two paths
+      // that differ only in a parameter's name answer the same requests.
+      const parts = route.path.split('/').filter(Boolean);
+      const key = parts.map((part) => (part.startsWith(':') ? ':' : part)).join('/');
+      const prior = seen.get(key);
+      if (prior) {
+        if (parts.join('/') === prior.parts) {
+          addFile(prior.file);
+          addFile(file);
+          notes.push(prior.file === file
+            ? 'routes/' + file + ' declares "' + prior.path + '" twice'
+            : 'routes/' + prior.file + ' and routes/' + file + ' both declare "' + prior.path + '"');
+        } else {
+          addFile(file);
+          addFile(prior.file);
+          notes.push('routes/' + file + ' is shadowed by routes/' + prior.file + ': "' + route.path + '" matches the same requests as "' + prior.path + '"');
         }
-        // matchRoute reads every ":name" segment as one wildcard, so two paths
-        // that differ only in a parameter's name answer the same requests.
-        const parts = route.path.split('/').filter(Boolean);
-        const key = parts.map((part) => (part.startsWith(':') ? ':' : part)).join('/');
-        const prior = seen.get(key);
-        if (prior) {
-          if (parts.join('/') === prior.parts) {
-            notes.push(prior.file === file
-              ? `routes/${file} declares "${prior.path}" twice`
-              : `routes/${prior.file} and routes/${file} both declare "${prior.path}"`);
-          } else {
-            notes.push(`routes/${file} is shadowed by routes/${prior.file}: "${route.path}" matches the same requests as "${prior.path}"`);
-          }
-          continue;
-        }
-        seen.set(key, { file, path: route.path, parts: parts.join('/') });
+        continue;
       }
+      seen.set(key, { file, path: route.path, parts: parts.join('/') });
+    } catch (err) {
+      addFile(file);
+      notes.push('routes/' + file + ': skipped — ' + String(err?.message ?? err));
     }
-  } finally {
-    process.chdir(previousCwd);
   }
-  return notes;
+}
+writeSync(2, '\\n' + marker + ':DONE:' + JSON.stringify({ notes, files }) + '\\n');
+process.exit(0);
+`;
+
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 15_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const childStdout = res.stdout ?? '';
+  const rawStderr = (res.stderr ?? '').replaceAll('\r\n', '\n');
+  let done = null;
+  let lastStarted = null;
+  const forwarded = [];
+  for (const line of rawStderr.split('\n')) {
+    if (line.startsWith(`${marker}:START:`)) {
+      try { lastStarted = JSON.parse(line.slice(marker.length + 7)); } catch {}
+    } else if (line.startsWith(`${marker}:DONE:`)) {
+      try { done = JSON.parse(line.slice(marker.length + 6)); } catch {}
+    } else {
+      forwarded.push(line);
+    }
+  }
+  if (childStdout) process.stderr.write(childStdout);
+  const cleanStderr = forwarded.join('\n').trim();
+  if (cleanStderr) process.stderr.write(`${cleanStderr}\n`);
+
+  if (done) return done;
+  const active = lastStarted ? `routes/${lastStarted}` : 'routes/*.mjs';
+  if (res.error?.code === 'ETIMEDOUT') {
+    return { notes: [`${active}: import timed out after 15s`], files: [active] };
+  }
+  const reason = res.error ? String(res.error.message ?? res.error) : `exited with status ${res.status ?? res.signal ?? 'unknown'}`;
+  return { notes: [`${active}: import failed: ${reason}`], files: [active] };
 }
 
 async function stepSyntax(projectDir, marker) {
@@ -956,8 +1027,8 @@ async function stepSyntax(projectDir, marker) {
   // route contract: a foreign project (no marker) keeps today's syntax step,
   // and so does a template without that loader (cli, worker, library), where
   // a routes/ folder is the project's own.
-  const contractNotes = hasRouteLoader(marker) ? await routeContractNotes(projectDir, routeParseFailed) : [];
-  if (!contractNotes.length) {
+  const contract = hasRouteLoader(marker) ? await routeContractCheck(projectDir, routeParseFailed) : { notes: [], files: [] };
+  if (!contract.notes.length) {
     return failures.length
       ? { name: 'syntax', status: 'fail', detail, notes: failures.slice(0, 3), files: total }
       : { name: 'syntax', status: 'pass', detail, files: total };
@@ -966,8 +1037,8 @@ async function stepSyntax(projectDir, marker) {
     return {
       name: 'syntax',
       status: 'fail',
-      detail: routeContractDetail(contractNotes),
-      notes: contractNotes.slice(0, 3),
+      detail: `route contract: ${contract.files.join(', ')}`,
+      notes: contract.notes.slice(0, 3),
       files: total,
     };
   }
@@ -975,7 +1046,7 @@ async function stepSyntax(projectDir, marker) {
     name: 'syntax',
     status: 'fail',
     detail,
-    notes: [...failures, ...contractNotes].slice(0, 3),
+    notes: [...failures, ...contract.notes].slice(0, 3),
     files: total,
   };
 }
