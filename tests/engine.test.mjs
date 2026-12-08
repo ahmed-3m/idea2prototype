@@ -3484,10 +3484,12 @@ test('route contract: doctor ignores commented-out and string-literal default ex
   assert.equal(check.detail, 'routes/helper.mjs has no default export');
 });
 
-// Review of Loop G1b (Bugbot High + Medium, CodeRabbit): a route that traps
+// Review of Loop G1b/G1c (Bugbot High + Medium, CodeRabbit): a route that traps
 // SIGTERM and stalls must still be killed via SIGKILL on the 15s deadline,
 // earlier route findings must not be lost when a later route times out, and
-// the timeout note must reflect the shared 15s import budget.
+// the terminal timeout reason stays within the 3-note cap even after 3 prior
+// findings. The fixture also sets a 35s self-exit deadline so a regressed run
+// cannot leave a stray process on POSIX.
 test('route contract: a SIGTERM-ignoring hang is killed by SIGKILL and earlier findings survive timeout', { timeout: 60_000 }, async (t) => {
   const projectDir = await scaffold(t, {});
   await mkdir(join(projectDir, 'routes'), { recursive: true });
@@ -3496,8 +3498,16 @@ test('route contract: a SIGTERM-ignoring hang is killed by SIGKILL and earlier f
     'export default { methods: { GET: async () => [200, {}] } };\n',
   );
   await writeFile(
+    join(projectDir, 'routes', 'b-bad.mjs'),
+    "export default { path: '/api/b', methods: [] };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'c-bad.mjs'),
+    "export default { path: '/api/c' };\n",
+  );
+  await writeFile(
     join(projectDir, 'routes', 'z-sigterm.mjs'),
-    "process.on('SIGTERM', () => {});\nsetInterval(() => {}, 60_000);\nawait new Promise(() => {});\nexport default { path: '/api/z', methods: { GET: async () => [200, {}] } };\n",
+    "process.on('SIGTERM', () => {});\nsetTimeout(() => process.exit(0), 35_000);\nawait new Promise(() => {});\nexport default { path: '/api/z', methods: { GET: async () => [200, {}] } };\n",
   );
   const res = spawnSync(process.execPath, [SCRIPT, 'check', '--json'], {
     cwd: projectDir,
@@ -3509,14 +3519,17 @@ test('route contract: a SIGTERM-ignoring hang is killed by SIGKILL and earlier f
   const syntax = stepNamed(report, 'syntax');
   assert.equal(report.status, 'FAIL');
   assert.equal(syntax.status, 'fail');
-  assert.equal(syntax.detail, 'route contract: routes/a-bad.mjs, routes/z-sigterm.mjs');
+  assert.equal(syntax.detail, 'route contract: routes/a-bad.mjs, routes/b-bad.mjs, routes/c-bad.mjs, routes/z-sigterm.mjs');
+  assert.equal(syntax.notes.length, 3);
   assert.equal(syntax.notes[0], 'routes/a-bad.mjs: skipped — route object has no path string');
-  assert.equal(syntax.notes[1], 'routes/z-sigterm.mjs: import timed out (combined route imports exceeded 15s)');
+  assert.equal(syntax.notes[1], 'routes/b-bad.mjs: skipped — methods is not an object');
+  assert.equal(syntax.notes[2], 'routes/z-sigterm.mjs: import timed out (combined route imports exceeded 15s)');
 });
 
-// Review of Loop G1b (Bugbot Low): regex literals containing /* or // (such as
-// /\/*/ or /https?:\/\//) must not open fake comments that hide export default,
-// while a real block comment after a division expression is still stripped.
+// Review of Loop G1b/G1c (Bugbot Low, CodeRabbit): regex literals containing /*
+// or // (such as /\/*/ or /https?:\/\//) must not open fake comments that hide
+// export default, a division expression with an identifier named `of` must not
+// start a regex, and a real block comment after division is still stripped.
 test('route contract: doctor handles regex literals containing /* or // before export default', { timeout: 180_000 }, async (t) => {
   const projectDir = await scaffold(t, {});
   await mkdir(join(projectDir, 'routes'), { recursive: true });
@@ -3526,7 +3539,8 @@ test('route contract: doctor handles regex literals containing /* or // before e
       'const re = /\\/*/;',
       'const url = /https?:\\/\\//;',
       'const cls = /[/*]/;',
-      "export default { path: '/api/re', methods: { GET: async () => [200, { ok: re.test('/') && url.test('http://x') && cls.test('*') }] } };",
+      'const of = 10;',
+      "const ratio = of / 2; export default { path: '/api/re', methods: { GET: async () => [200, { ok: ratio === 5 && re.test('/') && url.test('http://x') && cls.test('*') }] } };",
       '',
     ].join('\n'),
   );
@@ -3542,4 +3556,27 @@ test('route contract: doctor handles regex literals containing /* or // before e
     .checks.find((c) => c.name === 'route-exports');
   assert.equal(check.status, 'warn');
   assert.equal(check.detail, 'routes/div-comment.mjs has no default export');
+});
+
+// Review of Loop G1c (CodeRabbit): when boot forwards process.stdout.write to
+// stderr, a large write that triggers backpressure must still emit `drain` on
+// process.stdout instead of hanging until the server-start timeout.
+test('route contract: a route that awaits stdout drain after a large write still passes check --json', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'), { recursive: true });
+  await writeFile(
+    join(projectDir, 'routes', 'drain.mjs'),
+    [
+      'process.stderr.cork();',
+      'setImmediate(() => process.stderr.uncork());',
+      "const big = 'x'.repeat(32 * 1024) + '\\n';",
+      'if (!process.stdout.write(big)) {',
+      "  await new Promise((resolve) => process.stdout.once('drain', resolve));",
+      '}',
+      "export default { path: '/api/drain', methods: { GET: async () => [200, { ok: true }] } };",
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(stdout).status, 'PASS');
 });

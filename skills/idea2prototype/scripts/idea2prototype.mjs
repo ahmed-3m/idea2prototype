@@ -740,7 +740,7 @@ const hasRouteLoader = (marker) => marker?.template === 'web' || marker?.templat
 // static `export default` so commented-out or quoted examples are not mistaken
 // for real exports, while regexes like /\/*/ or /'/ never swallow later lines.
 const REGEX_KEYWORDS = new Set([
-  'return', 'case', 'throw', 'in', 'of', 'instanceof', 'typeof', 'void',
+  'return', 'case', 'throw', 'in', 'instanceof', 'typeof', 'void',
   'delete', 'new', 'yield', 'await', 'else', 'do', 'export', 'default',
 ]);
 const REGEX_BEFORE_PUNCT = new Set('({}[,:;?=!&|^~+*-/%<>'.split(''));
@@ -748,6 +748,8 @@ const REGEX_BEFORE_PUNCT = new Set('({}[,:;?=!&|^~+*-/%<>'.split(''));
 function stripJsCommentsAndStrings(src) {
   let out = '';
   let regexAllowed = true;
+  let pendingFor = false;
+  let forParenDepth = 0;
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     const next = src[i + 1];
@@ -784,6 +786,7 @@ function stripJsCommentsAndStrings(src) {
         out += ' ';
       }
       regexAllowed = false;
+      pendingFor = false;
     } else if (ch === "'" || ch === '"') {
       const quote = ch;
       i++;
@@ -793,6 +796,7 @@ function stripJsCommentsAndStrings(src) {
       }
       out += src[i] === '\n' ? '\n' : ' ';
       regexAllowed = false;
+      pendingFor = false;
     } else if (ch === '`') {
       i++;
       while (i < src.length && src[i] !== '`') {
@@ -802,26 +806,42 @@ function stripJsCommentsAndStrings(src) {
       }
       out += ' ';
       regexAllowed = false;
+      pendingFor = false;
     } else if (/[A-Za-z_$]/.test(ch)) {
       let end = i + 1;
       while (end < src.length && /[A-Za-z0-9_$]/.test(src[end])) end++;
       const word = src.slice(i, end);
       out += word;
-      regexAllowed = REGEX_KEYWORDS.has(word);
+      if (word === 'for') pendingFor = true;
+      else if (word !== 'await') pendingFor = false;
+      regexAllowed = word === 'of' ? forParenDepth > 0 : REGEX_KEYWORDS.has(word);
       i = end - 1;
     } else if (/[0-9]/.test(ch)) {
       let end = i + 1;
       while (end < src.length && /[0-9A-Za-z_.]/.test(src[end])) end++;
       out += src.slice(i, end);
       regexAllowed = false;
+      pendingFor = false;
       i = end - 1;
     } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
       out += ch + next;
       regexAllowed = false;
+      pendingFor = false;
       i++;
     } else {
       out += ch;
       if (!/\s/.test(ch)) {
+        if (ch === '(') {
+          if (pendingFor) {
+            forParenDepth = 1;
+            pendingFor = false;
+          } else if (forParenDepth > 0) {
+            forParenDepth++;
+          }
+        } else {
+          pendingFor = false;
+          if (ch === ')' && forParenDepth > 0) forParenDepth--;
+        }
         regexAllowed = ch !== ')' && ch !== ']' && REGEX_BEFORE_PUNCT.has(ch);
       }
     }
@@ -1063,6 +1083,9 @@ process.exit(0);
   if (done) return { notes, files };
   const active = lastStarted ? `routes/${lastStarted}` : 'routes/*.mjs';
   addFile(active);
+  // Keep the terminal timeout/crash reason inside stepSyntax's 3-note cap even
+  // when 3+ earlier routes already emitted findings.
+  if (notes.length >= 3) notes.splice(2);
   if (res.error?.code === 'ETIMEDOUT') {
     notes.push(`${active}: import timed out (combined route imports exceeded 15s)`);
     return { notes, files };
@@ -1453,14 +1476,27 @@ async function stepBoot(projectDir, testsStep, marker) {
   const previousCwd = process.cwd();
   process.chdir(projectDir);
   // Keep project import/boot output off stdout so `check --json` stays valid
-  // JSON, forwarding all arguments so callback-based `stdout.write` resolves.
+  // JSON, forwarding callbacks and backpressure `drain` from stderr to stdout.
   const origStdoutWrite = process.stdout.write;
-  process.stdout.write = (...args) => process.stderr.write(...args);
+  let waitingDrain = false;
+  const onStderrDrain = () => {
+    waitingDrain = false;
+    process.stdout.emit('drain');
+  };
+  process.stdout.write = (chunk, ...rest) => {
+    const ready = process.stderr.write(chunk, ...rest);
+    if (!ready && !waitingDrain) {
+      waitingDrain = true;
+      process.stderr.once('drain', onStderrDrain);
+    }
+    return ready;
+  };
   try {
     // Library projects have no server to probe — boot = import the public API.
     if (marker?.template === 'library') return await bootLibrary(projectDir);
     return await bootServer(projectDir, marker);
   } finally {
+    process.stderr.off('drain', onStderrDrain);
     process.stdout.write = origStdoutWrite;
     process.chdir(previousCwd);
   }
