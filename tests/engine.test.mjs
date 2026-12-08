@@ -2740,10 +2740,10 @@ test('on a Node whose test runner lacks --test-timeout, setting I2P_TEST_TIMEOUT
   const cleanEnv = { ...process.env };
   delete cleanEnv.NODE_TEST_CONTEXT;
   delete cleanEnv.I2P_TEST_TIMEOUT_MS;
-  const probe = spawnSync(process.execPath, ['--test', '--test-timeout=1000', 'a.test.mjs'], {
+  const probe = spawnSync(process.execPath, ['--test', '--test-timeout=30000', 'a.test.mjs'], {
     cwd: dir,
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: 45_000,
     env: cleanEnv,
   });
   if (probe.error) throw probe.error;
@@ -2769,6 +2769,11 @@ const LEAK_BY_SPAWN_BUDGET = {
     'the test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
   ],
 };
+// The family fixtures below use a 3000ms budget: Node 20.11-22 bound the
+// whole FILE by --test-timeout from the moment it starts loading, so a budget
+// near Node's own boot time can fire before any test reports and the verdict
+// becomes the bare timeout — a machine that booted slowly looked like a code
+// regression. 3000ms keeps boot comfortably inside the budget on loaded CI.
 const LEAK_BY_RUNNER = (file) => ({
   detail: `1 test passed, but ${file} never finished — a leaked handle, a test that never settles, or a file that needs more than the budget`,
   notes: [
@@ -2817,7 +2822,7 @@ test('tests that pass and then keep the process alive are diagnosed as a leaked 
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'a run that never finishes must fail');
   const step = testsStep(err);
@@ -2836,18 +2841,18 @@ test('a healthy test file slower than the whole-file budget is not reported as a
   if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole (--test-timeout is per test, or unsupported): the file below simply passes');
   const dir = await mkdtemp(join(tmpdir(), 'i2p-longfile-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
-  // Each slow test fits the 1000ms budget; together they outrun it. The
+  // Each slow test fits the 3000ms budget; together they outrun it. The
   // runner's clock starts when the file starts loading, so whether the first
   // slow test has reported by the cut depends on how fast Node booted: 1 or 2.
   await writeFile(join(dir, 'a.test.mjs'), [
     "import test from 'node:test';",
     "test('instant', () => {});",
-    "for (const n of [1, 2, 3]) test(`slow ${n}`, async () => { await new Promise((resolve) => setTimeout(resolve, 700)); });",
+    "for (const n of [1, 2, 3]) test(`slow ${n}`, async () => { await new Promise((resolve) => setTimeout(resolve, 1500)); });",
     '',
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'the file must exceed the budget');
   const step = testsStep(err);
@@ -2876,7 +2881,7 @@ test('a failing test is named even when a handle it left open keeps the run from
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);
@@ -2904,7 +2909,7 @@ test('a dash-led test file is still the file when the runner times it out', { ti
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'a run that never finishes must fail');
   const step = testsStep(err);
@@ -2940,7 +2945,7 @@ test('a failing test whose title ends with a test filename is still reported', {
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);
@@ -2963,7 +2968,7 @@ test('a top-level crash in one test file is not hidden when another file times o
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);
@@ -2989,7 +2994,7 @@ test('a file whose name ends with another test file name blames the timed-out fi
   ].join('\n'));
   const err = await i2p(['verify', '--json'], {
     cwd: dir,
-    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '3000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'must fail');
   const step = testsStep(err);
