@@ -358,8 +358,8 @@ async function cmdCheck(rest) {
 // boot). Past lockMaxAgeMs() (at least 30 minutes, or ceiling + 10 minutes) a
 // lock is stale even if its pid was recycled. The lock file itself stays a bare
 // PID so older pinned engines can still read it; the holder's stale-age limit
-// lives in a sibling `.meta` file bound to the lock's generation (pid + ino +
-// birthtimeNs) so a waiter or `doctor` with the default environment respects a
+// lives in a sibling `.meta` file bound to the lock's generation (pid + dev +
+// 64-bit ino) so a waiter or `doctor` with the default environment respects a
 // live raised-budget run without applying an old holder's budget to a successor.
 const LOCK_MAX_AGE_FLOOR_MS = 30 * 60_000;
 const LOCK_MAX_AGE_CEIL_MS = 40 * 60_000; // 30m spawn-budget ceiling + 10m margin
@@ -376,7 +376,7 @@ async function writeLockMeta(lockPath, maxAgeMs) {
     const st = await stat(lockPath, { bigint: true });
     await writeFile(
       `${lockPath}.meta`,
-      JSON.stringify({ pid: process.pid, ino: String(st.ino), birthtimeNs: String(st.birthtimeNs), maxAgeMs }),
+      JSON.stringify({ pid: process.pid, dev: String(st.dev), ino: String(st.ino), maxAgeMs }),
     );
   } catch {}
 }
@@ -387,8 +387,8 @@ async function readLockMaxAgeMs(lockPath, st, holder) {
     const meta = JSON.parse(await readFile(`${lockPath}.meta`, 'utf8'));
     if (
       meta?.pid === holder
+      && meta.dev === String(st.dev)
       && meta.ino === String(st.ino)
-      && meta.birthtimeNs === String(st.birthtimeNs)
       && Number.isInteger(meta.maxAgeMs)
       && meta.maxAgeMs >= LOCK_MAX_AGE_FLOOR_MS
       && meta.maxAgeMs <= LOCK_MAX_AGE_CEIL_MS

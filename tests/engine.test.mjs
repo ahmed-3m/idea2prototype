@@ -1985,7 +1985,7 @@ test('a live holder records its raised lock budget so default-env add and doctor
   // A stale meta sidecar from an earlier holder must not apply to a successor lock.
   await writeFile(lockPath, String(process.pid));
   await utimes(lockPath, old, old);
-  await writeFile(metaPath, JSON.stringify({ pid: process.pid, ino: '0', birthtimeNs: '0', maxAgeMs: 2_400_000 }));
+  await writeFile(metaPath, JSON.stringify({ pid: process.pid, dev: '0', ino: '0', maxAgeMs: 2_400_000 }));
   const successorDoc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
   assert.match(successorDoc.stdout, /lock\s+WARN\s+stale lock file \(35m old, pid \d+ — exceeds 30m limit\)/);
   await rm(lockPath, { force: true });
@@ -1996,8 +1996,8 @@ test('a live holder records its raised lock budget so default-env add and doctor
   const deadSt = await stat(lockPath, { bigint: true });
   await writeFile(metaPath, JSON.stringify({
     pid: 2147483646,
+    dev: String(deadSt.dev),
     ino: String(deadSt.ino),
-    birthtimeNs: String(deadSt.birthtimeNs),
     maxAgeMs: 2_400_000,
   }));
   const deadDoc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
