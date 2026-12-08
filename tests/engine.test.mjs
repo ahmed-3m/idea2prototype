@@ -1923,7 +1923,9 @@ test('a live holder records its raised lock budget so default-env add and doctor
   const real = realpathSync.native(projectDir);
   const key = process.platform === 'win32' ? real.toLowerCase() : real;
   const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
   t.after(() => rm(lockPath, { force: true }));
+  t.after(() => rm(metaPath, { force: true }));
 
   const cleanEnv = { ...process.env };
   delete cleanEnv.I2P_TEST_TIMEOUT_MS;
@@ -1944,7 +1946,11 @@ test('a live holder records its raised lock budget so default-env add and doctor
     await new Promise((r) => setTimeout(r, 50));
   }
   assert.ok(existsSync(readyFile), `holder never reached test: ${holderErr}`);
-  assert.equal(await readFile(lockPath, 'utf8'), `${holder.pid} 2400000`);
+  // Lock body stays a bare PID so older pinned engines (which parse Number(seen)) still read it.
+  assert.equal(await readFile(lockPath, 'utf8'), String(holder.pid));
+  const holderMeta = JSON.parse(await readFile(metaPath, 'utf8'));
+  assert.equal(holderMeta.pid, holder.pid);
+  assert.equal(holderMeta.maxAgeMs, 2_400_000);
 
   const old = new Date(Date.now() - 35 * 60_000);
   await utimes(lockPath, old, old);
@@ -1972,15 +1978,33 @@ test('a live holder records its raised lock budget so default-env add and doctor
   await writeFile(releaseFile, 'go');
   assert.equal(await holderExited, 0, holderErr);
   assert.equal(await waiterExited, 0, waiterErr);
+  assert.equal(existsSync(metaPath), false, 'lock meta sidecar must be cleaned up on release');
   const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
   assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
 
-  // Dead holder with a recorded raised budget still recovers immediately.
-  await writeFile(lockPath, '2147483646 2400000');
+  // A stale meta sidecar from an earlier holder must not apply to a successor lock.
+  await writeFile(lockPath, String(process.pid));
+  await utimes(lockPath, old, old);
+  await writeFile(metaPath, JSON.stringify({ pid: process.pid, ino: '0', birthtimeNs: '0', maxAgeMs: 2_400_000 }));
+  const successorDoc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(successorDoc.stdout, /lock\s+WARN\s+stale lock file \(35m old, pid \d+ — exceeds 30m limit\)/);
+  await rm(lockPath, { force: true });
+  await rm(metaPath, { force: true });
+
+  // Dead holder with a valid generation-matched raised budget still recovers immediately.
+  await writeFile(lockPath, '2147483646');
+  const deadSt = await stat(lockPath, { bigint: true });
+  await writeFile(metaPath, JSON.stringify({
+    pid: 2147483646,
+    ino: String(deadSt.ino),
+    birthtimeNs: String(deadSt.birthtimeNs),
+    maxAgeMs: 2_400_000,
+  }));
   const deadDoc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
   assert.match(deadDoc.stdout, /lock\s+WARN\s+stale lock file \([^)]*pid 2147483646 — pid 2147483646 dead\)/);
   const recovered = await i2p(['add', 'rate-limit'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
   assert.doesNotMatch(recovered.stderr, /waiting for another run/);
+  assert.equal(existsSync(metaPath), false);
 });
 
 // Review of H7 (CodeRabbit): when the lock cannot be created at all, add used

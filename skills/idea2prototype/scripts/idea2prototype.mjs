@@ -15,7 +15,7 @@
 // `check` prints a compact verdict (~10 lines) so an agent never reads raw logs.
 // I2P_TEST_TIMEOUT_MS (whole milliseconds, 100–2147483647; default 15000) is the
 // test budget for `check` and `verify`: of one test on Node 24+, of one test
-// FILE on Node 20.11–20.x and 21.2–22; on older Nodes without --test-timeout
+// FILE on Node 20.11–20.x and 21.2–23; on older Nodes without --test-timeout
 // (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
 // scales with it on all Nodes).
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -356,9 +356,11 @@ async function cmdCheck(rest) {
 // A queued check/verify waits out a full run of the one ahead of it (at least
 // 15 minutes, or the raised spawn-budget ceiling plus 5 minutes for syntax and
 // boot). Past lockMaxAgeMs() (at least 30 minutes, or ceiling + 10 minutes) a
-// lock is stale even if its pid was recycled. The lock records the holder's
-// own stale-age limit so a waiter or `doctor` with the default environment
-// respects a live raised-budget run.
+// lock is stale even if its pid was recycled. The lock file itself stays a bare
+// PID so older pinned engines can still read it; the holder's stale-age limit
+// lives in a sibling `.meta` file bound to the lock's generation (pid + ino +
+// birthtimeNs) so a waiter or `doctor` with the default environment respects a
+// live raised-budget run without applying an old holder's budget to a successor.
 const LOCK_MAX_AGE_FLOOR_MS = 30 * 60_000;
 const LOCK_MAX_AGE_CEIL_MS = 40 * 60_000; // 30m spawn-budget ceiling + 10m margin
 
@@ -369,14 +371,32 @@ function lockMaxAgeMs() {
   return Math.max(LOCK_MAX_AGE_FLOOR_MS, spawnBudgetCap(intendedTimeoutMs()) + 10 * 60_000);
 }
 
-// Lock format: "<pid> <maxAgeMs>" (or legacy "<pid>" with no recorded budget).
-function parseLockContent(text) {
-  const parts = String(text ?? '').trim().split(/\s+/).filter(Boolean);
-  const rawPid = parts.length >= 1 && parts.length <= 2 && /^\d+$/.test(parts[0]) ? Number(parts[0]) : 0;
-  const holder = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : 0;
-  const rawMax = parts.length === 2 && /^\d+$/.test(parts[1]) ? Number(parts[1]) : NaN;
-  const maxAgeMs = Number.isInteger(rawMax) && rawMax >= LOCK_MAX_AGE_FLOOR_MS && rawMax <= LOCK_MAX_AGE_CEIL_MS ? rawMax : null;
-  return { holder, maxAgeMs };
+async function writeLockMeta(lockPath, maxAgeMs) {
+  try {
+    const st = await stat(lockPath, { bigint: true });
+    await writeFile(
+      `${lockPath}.meta`,
+      JSON.stringify({ pid: process.pid, ino: String(st.ino), birthtimeNs: String(st.birthtimeNs), maxAgeMs }),
+    );
+  } catch {}
+}
+
+async function readLockMaxAgeMs(lockPath, st, holder) {
+  if (!st || !(holder > 0)) return null;
+  try {
+    const meta = JSON.parse(await readFile(`${lockPath}.meta`, 'utf8'));
+    if (
+      meta?.pid === holder
+      && meta.ino === String(st.ino)
+      && meta.birthtimeNs === String(st.birthtimeNs)
+      && Number.isInteger(meta.maxAgeMs)
+      && meta.maxAgeMs >= LOCK_MAX_AGE_FLOOR_MS
+      && meta.maxAgeMs <= LOCK_MAX_AGE_CEIL_MS
+    ) {
+      return meta.maxAgeMs;
+    }
+  } catch {}
+  return null;
 }
 
 // verify: run the same verdict on ANY Node project — used to judge projects
@@ -514,7 +534,7 @@ async function checkLock(projectDir) {
   const lockPath = projectLockPath(projectDir);
   let st;
   try {
-    st = await stat(lockPath);
+    st = await stat(lockPath, { bigint: true });
   } catch (err) {
     // only a genuinely missing path means "no lock" — an unreadable one is a
     // diagnosis, not absence
@@ -523,19 +543,18 @@ async function checkLock(projectDir) {
     }
     return { name: 'lock', status: 'warn', detail: `lock file unreadable (${err?.code ?? err})` };
   }
-  const age = Date.now() - st.mtimeMs;
+  const age = Date.now() - Number(st.mtimeMs);
   const ageSec = Math.round(age / 1000);
   const ageStr = ageSec >= 60 ? `${Math.round(ageSec / 60)}m` : `${ageSec}s`;
-  let parsed;
+  let holder = 0;
   try {
-    parsed = parseLockContent(await readFile(lockPath, 'utf8'));
+    holder = Number((await readFile(lockPath, 'utf8')).trim()) || 0;
   } catch {
     // exists but cannot be read: report without inferring a pid (an active
     // lock must never be judged stale on a read failure)
     return { name: 'lock', status: 'warn', detail: `lock file exists but is unreadable (${ageStr} old)` };
   }
-  const { holder } = parsed;
-  const maxAgeMs = parsed.maxAgeMs ?? lockMaxAgeMs();
+  const maxAgeMs = (await readLockMaxAgeMs(lockPath, st, holder)) ?? lockMaxAgeMs();
   const stale = age > maxAgeMs || (holder > 0 ? !pidAlive(holder) : age > 10_000);
   if (stale) {
     const reason = age > maxAgeMs
@@ -1185,7 +1204,7 @@ const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 const MAX_TEST_TIMEOUT_MS = 2_147_483_647; // Node --test-timeout 32-bit signed int ceiling
 
 // The test budget handed to the runner's --test-timeout: of one test on Node
-// 24+, of one test FILE on Node 20.11–20.x and 21.2–22; on older Nodes without
+// 24+, of one test FILE on Node 20.11–20.x and 21.2–23; on older Nodes without
 // --test-timeout (Node < 20.11, 21.0–21.1) it falls back to bare --test, so the
 // knob scales only the whole-run spawn budget. Unset keeps 15000. Judge mode
 // (`verify`) meets slower suites with this knob.
@@ -1299,7 +1318,7 @@ async function stepTests(projectDir, syntaxPassed) {
     };
   }
   // Top-level `ok N - <file>` / `not ok N - <file>` lines can represent a whole
-  // file (e.g. a file-level timeout on Node 20.11–22, or a top-level crash).
+  // file (e.g. a file-level timeout on Node 20.11–23, or a top-level crash).
   // Match each discovered test file's exact relative or absolute path — never a
   // bare suffix, which collides `ba.test.mjs` with `a.test.mjs` and treats a
   // test titled "renders a.test.mjs" as a file result. The TAP reporter doubles
@@ -1757,7 +1776,7 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
   let transient = 0;
   for (;;) {
     try {
-      await writeFile(lockPath, `${process.pid} ${ownMaxAgeMs}`, { flag: 'wx' });
+      await writeFile(lockPath, String(process.pid), { flag: 'wx' });
       break;
     } catch (err) {
       // Windows: creating a file another process is deleting fails with
@@ -1784,12 +1803,12 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
       if (err?.code !== 'ENOENT') unreadable = true;
       return null;
     };
-    const before = await stat(lockPath).catch(gone);
+    const before = await stat(lockPath, { bigint: true }).catch(gone);
     const seen = await readFile(lockPath, 'utf8').catch(gone);
     if ((!before || seen === null) && !unreadable) continue;
-    const { holder, maxAgeMs: holderMaxAgeMs } = parseLockContent(seen);
-    const maxAgeMs = holderMaxAgeMs ?? ownMaxAgeMs;
-    const age = before ? Date.now() - before.mtimeMs : 0;
+    const holder = Number(seen);
+    const maxAgeMs = (await readLockMaxAgeMs(lockPath, before, holder)) ?? ownMaxAgeMs;
+    const age = before ? Date.now() - Number(before.mtimeMs) : 0;
     // An empty file is a holder between create and write — stale only if old.
     // Past maxAgeMs any lock is stale: a recycled pid can look alive.
     const stale = !unreadable && (age > maxAgeMs || (holder > 0 ? !pidAlive(holder) : age > 10_000));
@@ -1812,9 +1831,12 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
       try {
         // Same file (inode + mtime), not just same content: a holder that was
         // just created is empty too, and must not be mistaken for the stale one.
-        const now = await stat(lockPath).catch(() => null);
-        const same = now && now.ino === before.ino && now.mtimeMs === before.mtimeMs;
-        if (same && (await readFile(lockPath, 'utf8').catch(() => null)) === seen) await rm(lockPath, { force: true });
+        const now = await stat(lockPath, { bigint: true }).catch(() => null);
+        const same = now && now.ino === before.ino && now.mtimeNs === before.mtimeNs;
+        if (same && (await readFile(lockPath, 'utf8').catch(() => null)) === seen) {
+          await rm(`${lockPath}.meta`, { force: true });
+          await rm(lockPath, { force: true });
+        }
       } finally {
         await rm(claim, { force: true });
       }
@@ -1832,11 +1854,15 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
   // die() exits without unwinding finally blocks — the exit hook covers it.
   const release = () => {
     try {
+      unlinkSync(`${lockPath}.meta`);
+    } catch {}
+    try {
       unlinkSync(lockPath);
     } catch {}
   };
   process.once('exit', release);
   try {
+    await writeLockMeta(lockPath, ownMaxAgeMs);
     return await fn();
   } finally {
     process.off('exit', release);
