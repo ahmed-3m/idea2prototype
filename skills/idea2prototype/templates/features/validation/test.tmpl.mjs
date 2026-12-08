@@ -136,3 +136,34 @@ test('validated(): passes through to handler on valid body', async () => {
   assert.deepEqual(res, [201, { created: 'Alice' }]);
   assert.equal(calledWith, ctx);
 });
+
+test('validate(): a bad schema throws, naming the field and the four tags', () => {
+  const tags = 'use one of string, number, boolean, array, optionally ending in "?"';
+  assert.throws(
+    () => validate({ count: 1 }, { count: 'integer' }),
+    { message: `invalid validation schema: field "count" has tag "integer" — ${tags}` },
+  );
+  assert.throws(
+    () => validate({ count: 1 }, { count: 1 }),
+    { message: `invalid validation schema: field "count" has tag 1 — ${tags}` },
+  );
+  assert.throws(
+    () => validate({ count: 'x' }, { count: 'string??' }),
+    { message: `invalid validation schema: field "count" has tag "string??" — ${tags}` },
+  );
+  for (const schema of [null, []]) {
+    assert.throws(
+      () => validate({ count: 1 }, schema),
+      { message: 'invalid validation schema: schema must be an object' },
+    );
+  }
+});
+
+test('validated(): a bad schema throws when the wrapper is created', () => {
+  assert.throws(
+    () => validated({ count: 'integer' }),
+    { message: 'invalid validation schema: field "count" has tag "integer" — use one of string, number, boolean, array, optionally ending in "?"' },
+  );
+  const wrapped = validated({ count: 'number?' });
+  assert.equal(typeof wrapped, 'function');
+});

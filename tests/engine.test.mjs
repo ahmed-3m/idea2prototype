@@ -2286,7 +2286,48 @@ test('add validation keeps the web project green and grows test count', async (t
   const projectDir = await scaffold(t, { feature: 'validation' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /14 tests passed/); // 3 web + 11 validation
+  assert.match(stdout, /16 tests passed/); // 3 web + 13 validation
+});
+
+// REGRESSION: validated({ count: 'integer' }) used to import cleanly, so check
+// PASSed and every request answered 400 blaming the client. The schema is
+// checked when the wrapper is created, so the route fails at import and the
+// syntax step names the file. A valid schema still passes check.
+test('validation bad schema fails check at import and a valid schema still passes', { timeout: 180_000 }, async (t) => {
+  const badDir = await scaffold(t, { feature: 'validation' });
+  await mkdir(join(badDir, 'routes'), { recursive: true });
+  await writeFile(join(badDir, 'routes', 'counted.mjs'), [
+    "import { validated } from '../validation.mjs';",
+    'export default {',
+    "  path: '/api/counted',",
+    "  methods: { POST: validated({ count: 'integer' })(async () => [200, { ok: true }]) },",
+    '};',
+    '',
+  ].join('\n'));
+  const report = await checkJson(badDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/counted.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/counted.mjs: import failed: invalid validation schema: field "count" has tag "integer" — use one of string, number, boolean, array, optionally ending in "?"',
+  ]);
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const goodDir = await scaffold(t, { feature: 'validation' });
+  await mkdir(join(goodDir, 'routes'), { recursive: true });
+  await writeFile(join(goodDir, 'routes', 'counted.mjs'), [
+    "import { validated } from '../validation.mjs';",
+    'export default {',
+    "  path: '/api/counted',",
+    "  methods: { POST: validated({ count: 'number' })(async () => [200, { ok: true }]) },",
+    '};',
+    '',
+  ].join('\n'));
+  const { stdout } = await i2p(['check'], { cwd: goodDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  assert.match(stdout, /16 tests passed/); // 3 web + 13 validation
 });
 
 test('add api-crud refuses validation as a reserved resource name (both add orders)', async (t) => {
