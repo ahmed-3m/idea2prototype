@@ -211,7 +211,7 @@ test('add auth-local keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /4 tests passed/); // 3 web + 1 auth
+  assert.match(stdout, /5 tests passed/); // 3 web + 2 auth
 });
 
 // Shared helper for the template-behavior tests: boot a scaffold's server as
@@ -333,7 +333,7 @@ test('add auth-local passes check twice in a row (re-check loop)', async (t) => 
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(second.stdout, /4 tests passed/);
+  assert.match(second.stdout, /5 tests passed/);
 });
 
 // HMAC key '' is public. An empty or whitespace-only data/.auth-secret used
@@ -415,6 +415,64 @@ test('auth-local generated tests never rewrite data/.auth-secret', async (t) => 
   assert.ok((await stat(secretPath)).mtimeMs < Date.now() - 24 * 60 * 60_000, 'data/.auth-secret was rewritten during check');
 });
 
+// REGRESSION: login of an unknown username used to skip scrypt, so it answered
+// ~30× faster than a wrong password and revealed which names were registered.
+// Both samples run the same scrypt and load slows both, so this is a lower
+// bound on the unknown path RELATIVE to the known path, never an upper bound
+// on wall time (the total-wall assertion removed from this suite was the
+// opposite kind). The scaffold's own suite must not measure time.
+test('auth-local login: an unknown username is not answered faster than a wrong password', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  const { port, stop } = await bootServer(t, projectDir);
+  const root = `http://127.0.0.1:${port}`;
+  const headers = { 'content-type': 'application/json' };
+  const username = `alice_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  const unknownBody = { username: 'no-such-user', password: 'wrong password!' };
+  const knownWrongBody = { username, password: 'wrong password!' };
+  // From before fetch to after the body is read, in this process.
+  const timedLogin = async (body) => {
+    const started = performance.now();
+    const res = await fetch(`${root}/api/auth/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    await res.text();
+    return { ms: performance.now() - started, status: res.status };
+  };
+  const median = (samples) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  try {
+    const register = await fetch(`${root}/api/auth/register`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ username, password: 'correct horse battery' }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(register.status, 201);
+    await timedLogin(unknownBody); // warm-up, discarded
+    await timedLogin(knownWrongBody);
+    const unknownTimes = [];
+    const knownTimes = [];
+    for (let i = 0; i < 7; i++) {
+      const unknown = await timedLogin(unknownBody);
+      const known = await timedLogin(knownWrongBody);
+      assert.equal(unknown.status, 401);
+      assert.equal(known.status, 401);
+      unknownTimes.push(unknown.ms);
+      knownTimes.push(known.ms);
+    }
+    const u = median(unknownTimes);
+    const k = median(knownTimes);
+    assert.ok(u >= k / 4, `unknown username answered in ${u}ms, a wrong password in ${k}ms — the unknown-username path skips the hash`);
+  } finally {
+    await stop();
+  }
+});
+
 // Pins #19's composition story: stacking several features (auth + two CRUD
 // resources + rate-limit) on one scaffold must stay green out of the box.
 test('stacking multiple features keeps the project green', async (t) => {
@@ -425,7 +483,7 @@ test('stacking multiple features keeps the project green', async (t) => {
   await i2p(['add', 'rate-limit'], { cwd: projectDir });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /13 tests passed/); // 3 web + 1 auth + 3+3 crud + 3 rate-limit
+  assert.match(stdout, /14 tests passed/); // 3 web + 2 auth + 3+3 crud + 3 rate-limit
 });
 
 // Executes the SKILL.md "Composing features" worked example literally:
@@ -498,7 +556,7 @@ test('protected posts: non-object body still 400 with a session', async () => {
 
   const first = await i2p(['check'], { cwd: projectDir });
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(first.stdout, /6 tests passed/); // 3 web + 1 auth + 2 protected posts
+  assert.match(first.stdout, /7 tests passed/); // 3 web + 2 auth + 2 protected posts
   // The unique-username pattern must also survive a re-check (data persists).
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
