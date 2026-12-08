@@ -3431,6 +3431,102 @@ test('route contract: paths that differ only in a parameter name are one route t
   assert.deepEqual(byPath(probes)['/api/users/42'].body, { who: 'id' });
 });
 
+// REGRESSION: routes load in sorted name order and the first path match wins
+// for every method. "/api/users/:id" therefore answers "/api/users/me". An
+// earlier static segment does not cover a later parameter, so that file stays
+// out of the notes.
+test('route contract: a static path declared after a covering parameter can never fire', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-users.mjs'),
+    "export default { path: '/api/users/:id', methods: { GET: async () => [200, { who: 'id' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'b-me.mjs'),
+    "export default { path: '/api/users/me', methods: { GET: async () => [200, { who: 'me' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'm-static.mjs'),
+    "export default { path: '/api/posts/me', methods: { GET: async () => [200, { who: 'static' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'z-live.mjs'),
+    "export default { path: '/api/posts/:id', methods: { GET: async () => [200, { who: 'post' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/b-me.mjs, routes/a-users.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/b-me.mjs is shadowed by routes/a-users.mjs: "/api/users/me" can never fire — "/api/users/:id" is loaded first and matches every request this path would',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/users/me', '/api/posts/me', '/api/posts/99']);
+  const got = byPath(probes);
+  assert.deepEqual(got['/api/users/me'].body, { who: 'id' });
+  assert.deepEqual(got['/api/posts/me'].body, { who: 'static' });
+  assert.deepEqual(got['/api/posts/99'].body, { who: 'post' });
+});
+
+// REGRESSION: one file's default array is consulted in order. The later
+// static path is dead; a sibling path the earlier route does not cover still
+// serves.
+test('route contract: a later path in the same file is shadowed by an earlier covering route', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'both.mjs'),
+    [
+      'export default [',
+      "  { path: '/api/users/:id', methods: { GET: async () => [200, { who: 'id' }] } },",
+      "  { path: '/api/users/me', methods: { GET: async () => [200, { who: 'me' }] } },",
+      "  { path: '/api/posts/:id', methods: { GET: async () => [200, { who: 'post' }] } },",
+      '];',
+      '',
+    ].join('\n'),
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/both.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/both.mjs declares "/api/users/me" after "/api/users/:id" — the later path can never fire',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/users/me', '/api/posts/99']);
+  const got = byPath(probes);
+  assert.deepEqual(got['/api/users/me'].body, { who: 'id' });
+  assert.deepEqual(got['/api/posts/99'].body, { who: 'post' });
+});
+
+// REGRESSION: both servers answer /api/health before routes are consulted.
+// A declared route with that path never sees a normal request. The note does
+// not say the path can never fire — "/api/health/" still reaches a route.
+test('route contract: declaring /api/health fails syntax because the server answers that path first', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'health.mjs'),
+    "export default { path: '/api/health', methods: { GET: async () => [200, { who: 'user' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/health.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/health.mjs declares "/api/health" — the server answers that path itself, before routes are consulted',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/health']);
+  const health = byPath(probes)['/api/health'];
+  assert.equal(health.status, 200);
+  assert.equal(health.body.status, 'ok');
+});
+
 // REGRESSION: the lint imports project code into the engine's own process, and
 // stdout is the report. A route file that prints while loading used to make
 // `check --json` unparseable — in the very case the lint exists for.

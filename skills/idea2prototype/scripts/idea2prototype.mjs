@@ -1049,9 +1049,16 @@ for (const file of names) {
         record([file], 'routes/' + file + ': skipped — ' + defect);
         continue;
       }
+      const parts = route.path.split('/').filter(Boolean);
+      // Both servers answer /api/health before the dispatch loop. Leave it
+      // out of seen so a later path is not judged against a route that
+      // never runs.
+      if (parts.join('/') === 'api/health') {
+        record([file], 'routes/' + file + ' declares "' + route.path + '" — the server answers that path itself, before routes are consulted');
+        continue;
+      }
       // matchRoute reads every ":name" segment as one wildcard, so two paths
       // that differ only in a parameter's name answer the same requests.
-      const parts = route.path.split('/').filter(Boolean);
       const key = parts.map((part) => (part.startsWith(':') ? ':' : part)).join('/');
       const prior = seen.get(key);
       if (prior) {
@@ -1070,7 +1077,35 @@ for (const file of names) {
         }
         continue;
       }
-      seen.set(key, { file, path: route.path, parts: parts.join('/') });
+      // First earlier route that matches every request this path would. A
+      // ":" segment matches any one segment. Keep the filtered array:
+      // ''.split('/') is [''], so rebuilding segments from the joined key
+      // would invent a segment on an empty path.
+      let cover = null;
+      for (const candidate of seen.values()) {
+        if (
+          candidate.segments.length === parts.length &&
+          candidate.segments.every((segment, i) => segment === parts[i] || segment.startsWith(':'))
+        ) {
+          cover = candidate;
+          break;
+        }
+      }
+      if (cover) {
+        if (cover.file === file) {
+          record(
+            [file],
+            'routes/' + file + ' declares "' + route.path + '" after "' + cover.path + '" — the later path can never fire',
+          );
+        } else {
+          record(
+            [file, cover.file],
+            'routes/' + file + ' is shadowed by routes/' + cover.file + ': "' + route.path + '" can never fire — "' + cover.path + '" is loaded first and matches every request this path would',
+          );
+        }
+        continue;
+      }
+      seen.set(key, { file, path: route.path, parts: parts.join('/'), segments: parts });
     } catch (err) {
       record([file], 'routes/' + file + ': skipped — ' + String(err?.message ?? err));
     }
