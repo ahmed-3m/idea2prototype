@@ -14,7 +14,8 @@
 //
 // `check` prints a compact verdict (~10 lines) so an agent never reads raw logs.
 // I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100; default 15000) is the
-// per-test budget for `check` and `verify`. The spawn budget scales with it.
+// test budget for `check` and `verify`: of one test on Node 24 and newer, of
+// one test FILE on Node 22 and older. The spawn budget scales with it.
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -848,8 +849,9 @@ async function discoverTestFiles(projectDir) {
 
 const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 
-// Per-test budget handed to the runner's --test-timeout. Unset keeps today's
-// 15000. Judge mode (`verify`) meets slower suites with this knob.
+// The test budget handed to the runner's --test-timeout: of one test on Node
+// 24 and newer, of one test FILE on Node 22 and older. Unset keeps 15000.
+// Judge mode (`verify`) meets slower suites with this knob.
 function testTimeoutMs() {
   const raw = process.env.I2P_TEST_TIMEOUT_MS;
   if (raw === undefined) return 15_000;
@@ -859,7 +861,7 @@ function testTimeoutMs() {
   return Number(raw);
 }
 
-// Spawn budget around the whole suite. t = per-test budget, n = test files.
+// Spawn budget around the whole suite. t = test budget, n = test files.
 //   cap      = min(1_800_000, max(300_000, 20 * t))   30 min ceiling; 20*t lets a
 //                                                     raised budget finish a slow suite
 //   budgetMs = min(cap, max(10_000, max(6 * t, 2 * t * n)))
@@ -928,12 +930,12 @@ async function stepTests(projectDir, syntaxPassed) {
     res = spawnSync(process.execPath, ['--test', ...fileArgs], spawnOpts);
     out = capture(res);
   }
-  // A hung test run surfaces two ways, by Node version. 22's runner enforces
-  // --test-timeout at the FILE level: a top-level infinite loop is killed by
-  // the runner itself (~15s, "testTimeoutFailure" + "# cancelled 1", clean
-  // exit). 24's runner never fires there, so the spawn budget is the only
-  // bound (ETIMEDOUT, no summary). Both must read as a timeout verdict —
-  // never "? failed of ?" or spawn plumbing.
+  // A run that never finishes is ended by one of two bounds. Node 22's runner
+  // enforces --test-timeout at the FILE level (a top-level infinite loop is
+  // killed by the runner itself, ~15s, "testTimeoutFailure" + "# cancelled 1",
+  // clean exit); Node 24's times out the single test and stays alive, so the
+  // spawn budget is what ends the run (ETIMEDOUT, no summary). Either way the
+  // verdict says what the TAP reported — never "? failed of ?" or spawn plumbing.
   if (res.error?.code === 'ENOBUFS') {
     return {
       name: 'tests',
@@ -942,34 +944,74 @@ async function stepTests(projectDir, syntaxPassed) {
       notes: ['quiet the logging in the tests (console.log in a hot loop?) and re-run'],
     };
   }
-  // Every reported test passed and the run still hit the spawn budget. Two
+  // Top-level `ok N - <file>` lines are per-FILE results; count tests only.
+  // The TAP reporter doubles the backslashes of an absolute Windows path
+  // (`D:\\tmp\\…\\-x.test.mjs`), so fold those before comparing.
+  const slash = (text) => text.trim().replaceAll('\\\\', '\\').replaceAll('\\', '/');
+  const filePaths = fileArgs.map(slash);
+  const fileIndexOf = (name) => filePaths.findIndex((f) => slash(name).endsWith(f)); // -1: a test
+  const countTap = (re) => [...out.matchAll(re)].filter((m) => fileIndexOf(m[1]) === -1).length;
+  // A `not ok` entry with the indented YAML block the TAP reporter prints
+  // under it. The block says why: the test's own error, or the runner.
+  const failuresTap = () => [...out.matchAll(/^not ok \d+ - (.+)\n((?: {2}[^\n]*\n)*)/gm)];
+  const runnerDidIt = (block) => /^ {2}failureType: '(?:testTimeoutFailure|cancelledByParent)'$/m.test(block);
+  const passed = countTap(/^ok \d+ - (.+)$/gm);
+  const failed = countTap(/^not ok \d+ - (.+)$/gm);
+  // The runner reports its own --test-timeout on the TEST (Node 24 and newer)
+  // or on the whole FILE (Node 22 and older: `not ok N - <file>`, even when
+  // every test in it had passed — there the budget bounds all of a file's
+  // tests together). Either way that is a bound that fired, not a verdict on
+  // what is wrong: what the tests reported decides.
+  const timedOutFiles = [
+    ...new Set(failuresTap().filter(([, name, block]) => fileIndexOf(name) !== -1 && /^ {2}failureType: 'testTimeoutFailure'$/m.test(block)).map(([, name]) => fileIndexOf(name))),
+  ];
+  const timedOutNames = timedOutFiles.map((i) => testFiles[i].split(sep).join('/'));
+  const runnerTimedOut = /test timed out after (\d+)ms/.exec(out)?.[1];
+  const spawnCut = res.error?.code === 'ETIMEDOUT';
+  const cut = spawnCut || timedOutFiles.length > 0;
+  // Every reported test passed and a bound still had to end the run. Two
   // causes look the same from here, so name both: a leaked handle (timer,
   // socket, or server) keeps the process open after the last passing test, or
-  // the suite was slower than the spawn budget. top-level `ok N - <file>` lines
-  // are per-FILE results; count tests only.
-  const filePaths = fileArgs.map((f) => f.replaceAll('\\', '/'));
-  const countTap = (re) => [...out.matchAll(re)].filter((m) => !filePaths.some((f) => m[1].trim().replaceAll('\\', '/').endsWith(f))).length;
-  const passed = countTap(/^ok \d+ - (.+)$/gm);
-  if (res.error?.code === 'ETIMEDOUT' && passed > 0 && countTap(/^not ok \d+ - (.+)$/gm) === 0) {
-    return {
-      name: 'tests',
-      status: 'fail',
-      detail: `${passed} test${passed === 1 ? '' : 's'} passed, but the run never finished — a leaked handle or a suite slower than the spawn budget`,
-      notes: [
-        'a leaked handle (timer, socket, or server) keeps the process open after the last passing test, or the suite ran out of spawn budget',
-        'the per-test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
-      ],
-    };
+  // the suite was slower than the bound that fired.
+  if (cut && passed > 0 && failed === 0) {
+    const count = `${passed} test${passed === 1 ? '' : 's'} passed, but`;
+    const more = timedOutFiles.length > 3 ? ` (+${timedOutFiles.length - 3} more)` : '';
+    const [detail, notes] = spawnCut
+      ? [
+        `${count} the run never finished — a leaked handle or a suite slower than the spawn budget`,
+        [
+          'a leaked handle (timer, socket, or server) keeps the process open after the last passing test, or the suite ran out of spawn budget',
+          'the test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
+        ],
+      ]
+      : [
+        `${count} ${timedOutNames.slice(0, 3).join(', ')}${more} never finished — a leaked handle, a test that never settles, or a file that needs more than the budget`,
+        [
+          'on this Node version the runner applies the budget to the whole test FILE (all of its tests together), not to one test — Node 24 and newer apply it to each test',
+          'the budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100): raise it if the file is merely long, otherwise find the handle, or the test that never settles, that keeps it open',
+        ],
+      ];
+    return { name: 'tests', status: 'fail', detail, notes };
   }
-  const fileTimeoutMs = /test timed out after (\d+)ms/.exec(out)?.[1];
-  if (res.error?.code === 'ETIMEDOUT' || fileTimeoutMs !== undefined) {
+  // A failing test is the news even when a bound then ended the run: a test
+  // that throws before closing its server or timer leaves a failure AND an
+  // open handle behind. Only a run with nothing else to report gets the bare
+  // timeout verdict — a test the runner itself timed out or cancelled is not
+  // news, it is the timeout.
+  const failedForReal = failuresTap().filter(([, name, block]) => fileIndexOf(name) === -1 && !runnerDidIt(block)).length;
+  if (failedForReal === 0 && (spawnCut || runnerTimedOut !== undefined)) {
     return {
       name: 'tests',
       status: 'fail',
-      detail: res.error?.code === 'ETIMEDOUT'
+      detail: spawnCut
         ? `tests timed out after ${Math.round(spawnOpts.timeout / 1000)}s — no summary produced`
-        : `tests timed out — the runner's own timeout killed the blocked test (after ${fileTimeoutMs}ms)`,
-      notes: ['a test file blocked past every bound — infinite loop, hung worker, or slower than the per-test budget?'],
+        : `tests timed out — the runner's own timeout killed the blocked test (after ${runnerTimedOut}ms)`,
+      notes: [
+        'a test file blocked past every bound — infinite loop, hung worker, or slower than the budget?',
+        ...(spawnCut || timedOutFiles.length === 0
+          ? []
+          : ['on this Node version the runner applies the budget to the whole test FILE, not to one test — it is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100)']),
+      ],
     };
   }
   const counts = {};
@@ -980,15 +1022,23 @@ async function stepTests(projectDir, syntaxPassed) {
     const fileWord = testFiles.length === 1 ? 'file' : 'files';
     return { name: 'tests', status: 'pass', detail: `${ran} tests passed (${testFiles.length} ${fileWord})` };
   }
-  const notes = [...out.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1]).slice(0, 3);
+  // A file the runner timed out is a bound, not a failing test.
+  const notes = [...out.matchAll(/^not ok \d+ - (.+)$/gm)]
+    .map((m) => m[1])
+    .filter((name) => !timedOutFiles.includes(fileIndexOf(name)))
+    .slice(0, cut ? 2 : 3);
   const runnerError = /^# (Error:.*)$/m.exec(out)?.[1];
   if (runnerError) notes.unshift(runnerError);
+  if (cut) notes.push('after that the run never finished: a handle (server, timer, socket) that a failing test left open keeps the process alive');
   if (!notes.length && res.error) notes.push(String(res.error.message ?? res.error));
   if (!notes.length) notes.push(firstMeaningfulLine(out));
+  // A run cut short prints no summary: count what the TAP reported before it.
+  const failCount = counts.fail ?? (failed || '?');
+  const ran = counts.tests ?? (passed + failed || '?');
   return {
     name: 'tests',
     status: 'fail',
-    detail: `${counts.fail ?? '?'} failed of ${counts.tests ?? '?'}`,
+    detail: `${failCount} failed of ${ran}`,
     notes,
   };
 }

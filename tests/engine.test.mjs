@@ -2237,11 +2237,9 @@ test('check run twice on an upload scaffold leaves nothing in uploads/', { timeo
   assert.equal(left, 0, 'files accumulate in uploads/ on every check');
 });
 
-test('I2P_TEST_TIMEOUT_MS rejects an invalid value and the spawn budget floor is 10s', { timeout: 90_000 }, async (t) => {
+test('I2P_TEST_TIMEOUT_MS rejects an invalid value and a hanging test gets a timeout verdict naming the bound that cut it', { timeout: 90_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'i2p-budget-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
-  // The test never settles, and the interval keeps the process alive after the
-  // runner's own timeout, so the spawn budget — not --test-timeout — is what cuts it off.
   await writeFile(join(dir, 'a.test.mjs'), [
     "import test from 'node:test';",
     "test('hangs', () => new Promise(() => {}));",
@@ -2255,6 +2253,12 @@ test('I2P_TEST_TIMEOUT_MS rejects an invalid value and the spawn budget floor is
       `expected a rejection for I2P_TEST_TIMEOUT_MS=${bad}`,
     );
   }
+  // The same hanging test is ended by whichever bound comes first, and the
+  // verdict names that bound. Node 24's runner reports the test at the budget
+  // but the interval keeps the process alive, so the spawn budget — floored at
+  // 10 s — is what ends the run. Node 22's runner applies --test-timeout to the
+  // whole file and ends the run itself at the budget. Both are timeout
+  // verdicts; "? failed of ?" and spawn plumbing are regressions (#57.3).
   for (const ms of ['100', '1000']) {
     const err = await i2p(['verify', '--json'], {
       cwd: dir,
@@ -2262,7 +2266,11 @@ test('I2P_TEST_TIMEOUT_MS rejects an invalid value and the spawn budget floor is
     }).then(() => null, (e) => e);
     assert.ok(err, `t=${ms} must fail the hanging test`);
     const tests = JSON.parse(err.stdout).steps.find((s) => s.name === 'tests');
-    assert.match(tests.detail, /tests timed out after 10s/, `t=${ms} detail: ${tests?.detail}`);
+    assert.ok(
+      tests.detail === 'tests timed out after 10s — no summary produced'
+        || tests.detail === `tests timed out — the runner's own timeout killed the blocked test (after ${ms}ms)`,
+      `t=${ms} detail: ${tests?.detail}`,
+    );
   }
 });
 
@@ -2289,6 +2297,50 @@ test('a passing test that prints unknown option runs exactly once', async (t) =>
   assert.equal(runs, 1, `test file executed ${runs}x`);
 });
 
+// What the tests step says when every reported test passed and a bound still
+// had to end the run — one wording per bound. Node 24's runner never fires for
+// a leaked handle, so the spawn budget ends the run; Node 22's runner applies
+// --test-timeout to the whole file and ends it at the budget, naming the file.
+const LEAK_BY_SPAWN_BUDGET = {
+  detail: '1 test passed, but the run never finished — a leaked handle or a suite slower than the spawn budget',
+  notes: [
+    'a leaked handle (timer, socket, or server) keeps the process open after the last passing test, or the suite ran out of spawn budget',
+    'the test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
+  ],
+};
+const LEAK_BY_RUNNER = (file) => ({
+  detail: `1 test passed, but ${file} never finished — a leaked handle, a test that never settles, or a file that needs more than the budget`,
+  notes: [
+    'on this Node version the runner applies the budget to the whole test FILE (all of its tests together), not to one test — Node 24 and newer apply it to each test',
+    'the budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100): raise it if the file is merely long, otherwise find the handle, or the test that never settles, that keeps it open',
+  ],
+});
+const testsStep = (err) => JSON.parse(err.stdout).steps.find((s) => s.name === 'tests');
+
+// Does this Node's runner apply --test-timeout to the whole FILE (Node 22 and
+// older) or to each test (Node 24 and newer)? Measured on the runner, not
+// looked up by version: a file that spends longer than the budget before its
+// only — passing — test times out only on a file-level runner.
+async function runnerBoundsTheWholeFile(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-runner-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'probe.test.mjs'), [
+    "import test from 'node:test';",
+    'await new Promise((resolve) => setTimeout(resolve, 700));',
+    "test('past the budget, but instant', () => {});",
+    '',
+  ].join('\n'));
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const res = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-timeout=300', 'probe.test.mjs'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env,
+  });
+  return /test timed out after 300ms/.test(`${res.stdout ?? ''}${res.stderr ?? ''}`);
+}
+
 test('tests that pass and then keep the process alive are diagnosed as a leaked handle or a slow suite', { timeout: 60_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'i2p-leak-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
@@ -2303,12 +2355,96 @@ test('tests that pass and then keep the process alive are diagnosed as a leaked 
     env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
   }).then(() => null, (e) => e);
   assert.ok(err, 'a run that never finishes must fail');
-  const step = JSON.parse(err.stdout).steps.find((s) => s.name === 'tests');
-  assert.match(step.detail, /1 test passed, but the run never finished — a leaked handle or a suite slower than the spawn budget/);
+  const step = testsStep(err);
+  const got = JSON.stringify({ detail: step.detail, notes: step.notes });
+  assert.ok(
+    got === JSON.stringify(LEAK_BY_SPAWN_BUDGET) || got === JSON.stringify(LEAK_BY_RUNNER('a.test.mjs')),
+    `unexpected verdict: ${got}`,
+  );
+});
+
+// REGRESSION. Where the runner bounds the whole file, a file of healthy tests
+// that together outrun the budget is cut exactly like a hung one, and was
+// reported as "the runner's own timeout killed the blocked test" — pointing at
+// a blocked test that does not exist.
+test('a healthy test file slower than the whole-file budget is not reported as a blocked test', { timeout: 60_000 }, async (t) => {
+  if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole (--test-timeout is per test, or unsupported): the file below simply passes');
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-longfile-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  // Each slow test fits the 1000ms budget; together they outrun it. The
+  // runner's clock starts when the file starts loading, so whether the first
+  // slow test has reported by the cut depends on how fast Node booted: 1 or 2.
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('instant', () => {});",
+    "for (const n of [1, 2, 3]) test(`slow ${n}`, async () => { await new Promise((resolve) => setTimeout(resolve, 700)); });",
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'the file must exceed the budget');
+  const step = testsStep(err);
+  assert.match(
+    step.detail,
+    /^[12] tests? passed, but a\.test\.mjs never finished — a leaked handle, a test that never settles, or a file that needs more than the budget$/,
+    `detail: ${step.detail}`,
+  );
+  assert.deepEqual(step.notes, LEAK_BY_RUNNER('a.test.mjs').notes);
+});
+
+// REGRESSION. The commonest way a suite both fails and hangs: a test throws
+// before closing the server or timer it opened. The TAP names the failing
+// test, but every run that never finishes used to get the bare timeout verdict
+// ("no summary produced" where the spawn budget ends it, "the runner's own
+// timeout killed the blocked test" where the runner does) and the name was
+// lost with it.
+test('a failing test is named even when a handle it left open keeps the run from finishing', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-failsleak-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('fails before closing its server', () => { throw new Error('boom'); });",
+    'setInterval(() => {}, 1000); // the server the test never closed',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  // A run the runner ends prints a summary; one the spawn budget kills prints
+  // none, and only the TAP lines are left to count.
+  assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
   assert.deepEqual(step.notes, [
-    'a leaked handle (timer, socket, or server) keeps the process open after the last passing test, or the suite ran out of spawn budget',
-    'the per-test budget is I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100); the spawn budget scales with it',
+    'fails before closing its server',
+    'after that the run never finished: a handle (server, timer, socket) that a failing test left open keeps the process alive',
   ]);
+});
+
+// REGRESSION (Windows). A dash-led test file is passed to the runner as an
+// absolute path, and the runner prints that name with its backslashes doubled
+// (`D:\\tmp\\…\\-x.test.mjs`). The entry was never recognised as the file.
+test('a dash-led test file is still the file when the runner times it out', { timeout: 60_000 }, async (t) => {
+  if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole (--test-timeout is per test, or unsupported): nothing times out below');
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-dashleak-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, '-x.test.mjs'), [
+    "import test from 'node:test';",
+    "test('passes instantly', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'a run that never finishes must fail');
+  const step = testsStep(err);
+  const got = JSON.stringify({ detail: step.detail, notes: step.notes });
+  assert.equal(got, JSON.stringify(LEAK_BY_RUNNER('-x.test.mjs')));
 });
 
 test('verify returns by itself when close works but a timer stays running', async (t) => {

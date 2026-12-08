@@ -23,6 +23,7 @@ Guidance for coding agents working on THIS repository.
 - Normalize `\r\n` before parsing TAP from spawned `node --test`.
 - Strip `NODE_TEST_CONTEXT` from the env when spawning `node --test` from inside a test runner.
 - Use `process.execPath`, never `"node"`. Pass explicit test file paths to `node --test` — glob arguments need Node >= 21.
+- `--test-timeout` means two things. Node 22's runner applies it to the whole test FILE and reports `not ok N - <file>` even when every test in it passed; Node 24's applies it to each test. Read the TAP's file-level entry (`failureType: 'testTimeoutFailure'`), never assume one shape — and run the suite on Node 22 as well as 24 before claiming done.
 
 ## Conventions
 
