@@ -23,7 +23,7 @@ Guidance for coding agents working on THIS repository.
 - Normalize `\r\n` before parsing TAP from spawned `node --test`.
 - Strip `NODE_TEST_CONTEXT` from the env when spawning `node --test` from inside a test runner.
 - Use `process.execPath`, never `"node"`. Pass explicit test file paths to `node --test` — glob arguments need Node >= 21.
-- `--test-timeout` means three things across CI. Node 24+ applies it to each test; Node 20.11–22 applies it to the whole test FILE and reports `not ok N - <file>` even when every test in it passed; Node < 20.11 (including CI's Node 18) rejects the flag and takes the bare `--test` fallback, where `I2P_TEST_TIMEOUT_MS` sets only the whole-run spawn budget. Read the TAP's file-level entry (`failureType: 'testTimeoutFailure'`), never assume one shape — and run the suite on Node 22 as well as 24 before claiming done.
+- `--test-timeout` means three things across CI. Node 24+ applies it to each test; Node 20.11–20.x and 21.2–22 apply it to the whole test FILE and report `not ok N - <file>` even when every test in it passed; Node < 20.11 (including CI's Node 18) and 21.0–21.1 reject the flag and take the bare `--test` fallback, where `I2P_TEST_TIMEOUT_MS` sets only the whole-run spawn budget. Read the TAP's file-level entry (`failureType: 'testTimeoutFailure'`), never assume one shape — and run the suite on Node 22 as well as 24 before claiming done.
 
 ## Conventions
 

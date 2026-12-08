@@ -1849,10 +1849,12 @@ test('a lock far older than any run is taken over even if its pid looks alive', 
   const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
   t.after(() => rm(lockPath, { force: true }));
 
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
   await writeFile(lockPath, String(process.pid)); // alive: this test process
   const old = new Date(Date.now() - 31 * 60_000);
   await utimes(lockPath, old, old);
-  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, timeout: 20_000 });
+  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
   assert.doesNotMatch(stderr, /waiting for another run/);
   const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
   assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
@@ -1892,6 +1894,93 @@ test("a raised test budget keeps a live holder's lock from being judged stale", 
   assert.equal(await exited, 0, stderr);
   const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
   assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+});
+
+// Review of Loop F5 (CodeRabbit Major): the holder records its own stale-age
+// limit in the lock file so a default-env waiter or doctor respects a live
+// raised-budget run instead of taking over or flagging it stale, while a dead
+// holder still recovers immediately.
+test('a live holder records its raised lock budget so default-env add and doctor respect it while dead holders recover immediately', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const sigDir = await mkdtemp(join(tmpdir(), 'i2p-lock-sig-'));
+  t.after(() => rm(sigDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const readyFile = join(sigDir, 'ready');
+  const releaseFile = join(sigDir, 'release');
+  t.after(() => writeFile(releaseFile, 'go').catch(() => {}));
+  await writeFile(join(projectDir, 'tests', 'zz-hold.test.mjs'), [
+    "import test from 'node:test';",
+    "import { existsSync, writeFileSync } from 'node:fs';",
+    "test('hold lock briefly', async () => {",
+    "  writeFileSync(process.env.I2P_HOLD_READY, 'ready');",
+    '  const stop = Date.now() + 25_000;',
+    '  while (Date.now() < stop && !existsSync(process.env.I2P_HOLD_RELEASE)) {',
+    '    await new Promise((r) => setTimeout(r, 50));',
+    '  }',
+    '});',
+    '',
+  ].join('\n'));
+
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  t.after(() => rm(lockPath, { force: true }));
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  const holder = spawn(process.execPath, [SCRIPT, 'check'], {
+    cwd: projectDir,
+    env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000', I2P_HOLD_READY: readyFile, I2P_HOLD_RELEASE: releaseFile },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const holderExited = new Promise((resolve) => holder.once('exit', resolve));
+  let holderErr = '';
+  holder.stderr.on('data', (c) => { holderErr += c; });
+  t.after(() => holder.kill());
+
+  const readyDeadline = Date.now() + 25_000;
+  while (Date.now() < readyDeadline && holder.exitCode === null && !existsSync(readyFile)) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(readyFile), `holder never reached test: ${holderErr}`);
+  assert.equal(await readFile(lockPath, 'utf8'), `${holder.pid} 2400000`);
+
+  const old = new Date(Date.now() - 35 * 60_000);
+  await utimes(lockPath, old, old);
+
+  const doc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(doc.stdout, new RegExp(`lock\\s+WARN\\s+active lock file \\(35m old, pid ${holder.pid}\\)`));
+
+  const waiter = spawn(process.execPath, [SCRIPT, 'add', 'cors'], {
+    cwd: projectDir,
+    env: cleanEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const waiterExited = new Promise((resolve) => waiter.once('exit', resolve));
+  let waiterErr = '';
+  waiter.stderr.on('data', (c) => { waiterErr += c; });
+  t.after(() => waiter.kill());
+
+  const waitDeadline = Date.now() + 15_000;
+  while (Date.now() < waitDeadline && waiter.exitCode === null && !/waiting for another run/.test(waiterErr)) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.match(waiterErr, new RegExp(`waiting for another run \\(pid ${holder.pid}\\)`));
+  assert.equal(waiter.exitCode, null, 'default-env add must wait for a live raised-budget holder');
+
+  await writeFile(releaseFile, 'go');
+  assert.equal(await holderExited, 0, holderErr);
+  assert.equal(await waiterExited, 0, waiterErr);
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+
+  // Dead holder with a recorded raised budget still recovers immediately.
+  await writeFile(lockPath, '2147483646 2400000');
+  const deadDoc = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
+  assert.match(deadDoc.stdout, /lock\s+WARN\s+stale lock file \([^)]*pid 2147483646 — pid 2147483646 dead\)/);
+  const recovered = await i2p(['add', 'rate-limit'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.doesNotMatch(recovered.stderr, /waiting for another run/);
 });
 
 // Review of H7 (CodeRabbit): when the lock cannot be created at all, add used
@@ -2134,11 +2223,13 @@ test('doctor reports a stale lock file and does not delete or acquire it', async
   const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
   t.after(() => rm(lockPath, { force: true }));
 
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
   await writeFile(lockPath, String(process.pid));
   const old = new Date(Date.now() - 31 * 60_000);
   await utimes(lockPath, old, old);
 
-  const { stdout } = await i2p(['doctor'], { cwd: projectDir });
+  const { stdout } = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
   assert.match(stdout, /lock\s+WARN/);
   assert.match(stdout, /stale/);
   assert.ok(existsSync(lockPath), 'doctor must not delete the lock file');
@@ -2156,13 +2247,15 @@ test('doctor calls a 35-minute-old lock stale by default and active with a raise
   const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
   t.after(() => rm(lockPath, { force: true }));
 
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
   await writeFile(lockPath, String(process.pid));
   const old = new Date(Date.now() - 35 * 60_000);
   await utimes(lockPath, old, old);
 
-  const byDefault = await i2p(['doctor'], { cwd: projectDir });
+  const byDefault = await i2p(['doctor'], { cwd: projectDir, env: cleanEnv });
   assert.match(byDefault.stdout, /lock\s+WARN\s+stale lock file \(35m old, pid \d+ — exceeds 30m limit\)/);
-  const raised = await i2p(['doctor'], { cwd: projectDir, env: { ...process.env, I2P_TEST_TIMEOUT_MS: '900000' } });
+  const raised = await i2p(['doctor'], { cwd: projectDir, env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '900000' } });
   assert.match(raised.stdout, /lock\s+WARN\s+active lock file \(35m old, pid \d+\)/);
   assert.equal(await readFile(lockPath, 'utf8'), String(process.pid), 'doctor must not touch the lock file');
 });
@@ -2370,19 +2463,23 @@ test('on a Node whose test runner lacks --test-timeout, setting I2P_TEST_TIMEOUT
   const dir = await mkdtemp(join(tmpdir(), 'i2p-notimeout-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   await writeFile(join(dir, 'a.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
-  const env = { ...process.env };
-  delete env.NODE_TEST_CONTEXT;
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
   const probe = spawnSync(process.execPath, ['--test', '--test-timeout=1000', 'a.test.mjs'], {
     cwd: dir,
     encoding: 'utf8',
-    env,
+    timeout: 15_000,
+    env: cleanEnv,
   });
-  if (probe.status === 0 || !/: bad option: --test-timeout\b/.test(probe.stderr ?? '')) {
+  if (probe.error) throw probe.error;
+  if (probe.status === 0) {
     return t.skip('this Node supports --test-timeout');
   }
-  const silent = await i2p(['verify'], { cwd: dir });
+  assert.match(probe.stderr ?? '', /: bad option: --test-timeout\b/, `unexpected probe failure (status ${probe.status}): ${probe.stderr}`);
+  const silent = await i2p(['verify'], { cwd: dir, env: cleanEnv });
   assert.doesNotMatch(silent.stderr, /no --test-timeout/);
-  const warned = await i2p(['verify'], { cwd: dir, env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' } });
+  const warned = await i2p(['verify'], { cwd: dir, env: { ...cleanEnv, I2P_TEST_TIMEOUT_MS: '1000' } });
   assert.match(warned.stdout, /PASS \(2\/3 passed\)/);
   assert.match(warned.stderr, /this Node's test runner has no --test-timeout — I2P_TEST_TIMEOUT_MS sets only the whole-run budget \(10s\)/);
 });

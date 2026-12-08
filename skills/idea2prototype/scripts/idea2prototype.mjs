@@ -13,10 +13,11 @@
 //   idea2prototype list [--json]
 //
 // `check` prints a compact verdict (~10 lines) so an agent never reads raw logs.
-// I2P_TEST_TIMEOUT_MS (whole milliseconds, minimum 100; default 15000) is the
+// I2P_TEST_TIMEOUT_MS (whole milliseconds, 100–2147483647; default 15000) is the
 // test budget for `check` and `verify`: of one test on Node 24+, of one test
-// FILE on Node 20.11–22; on Node < 20.11 the runner lacks --test-timeout so
-// it sets only the whole-run spawn budget (which scales with it on all Nodes).
+// FILE on Node 20.11–20.x and 21.2–22; on older Nodes without --test-timeout
+// (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
+// scales with it on all Nodes).
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -355,14 +356,27 @@ async function cmdCheck(rest) {
 // A queued check/verify waits out a full run of the one ahead of it (at least
 // 15 minutes, or the raised spawn-budget ceiling plus 5 minutes for syntax and
 // boot). Past lockMaxAgeMs() (at least 30 minutes, or ceiling + 10 minutes) a
-// lock is stale even if its pid was recycled. Both scale with
-// I2P_TEST_TIMEOUT_MS so a raised budget never lets another run (or doctor)
-// mistake a live run's lock for a stale one.
+// lock is stale even if its pid was recycled. The lock records the holder's
+// own stale-age limit so a waiter or `doctor` with the default environment
+// respects a live raised-budget run.
+const LOCK_MAX_AGE_FLOOR_MS = 30 * 60_000;
+const LOCK_MAX_AGE_CEIL_MS = 40 * 60_000; // 30m spawn-budget ceiling + 10m margin
+
 function lockWaitMs() {
   return Math.max(15 * 60_000, spawnBudgetCap(intendedTimeoutMs()) + 5 * 60_000);
 }
 function lockMaxAgeMs() {
-  return Math.max(30 * 60_000, spawnBudgetCap(intendedTimeoutMs()) + 10 * 60_000);
+  return Math.max(LOCK_MAX_AGE_FLOOR_MS, spawnBudgetCap(intendedTimeoutMs()) + 10 * 60_000);
+}
+
+// Lock format: "<pid> <maxAgeMs>" (or legacy "<pid>" with no recorded budget).
+function parseLockContent(text) {
+  const parts = String(text ?? '').trim().split(/\s+/).filter(Boolean);
+  const rawPid = parts.length >= 1 && parts.length <= 2 && /^\d+$/.test(parts[0]) ? Number(parts[0]) : 0;
+  const holder = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : 0;
+  const rawMax = parts.length === 2 && /^\d+$/.test(parts[1]) ? Number(parts[1]) : NaN;
+  const maxAgeMs = Number.isInteger(rawMax) && rawMax >= LOCK_MAX_AGE_FLOOR_MS && rawMax <= LOCK_MAX_AGE_CEIL_MS ? rawMax : null;
+  return { holder, maxAgeMs };
 }
 
 // verify: run the same verdict on ANY Node project — used to judge projects
@@ -512,15 +526,16 @@ async function checkLock(projectDir) {
   const age = Date.now() - st.mtimeMs;
   const ageSec = Math.round(age / 1000);
   const ageStr = ageSec >= 60 ? `${Math.round(ageSec / 60)}m` : `${ageSec}s`;
-  let holder = 0;
+  let parsed;
   try {
-    holder = Number((await readFile(lockPath, 'utf8')).trim()) || 0;
+    parsed = parseLockContent(await readFile(lockPath, 'utf8'));
   } catch {
     // exists but cannot be read: report without inferring a pid (an active
     // lock must never be judged stale on a read failure)
     return { name: 'lock', status: 'warn', detail: `lock file exists but is unreadable (${ageStr} old)` };
   }
-  const maxAgeMs = lockMaxAgeMs();
+  const { holder } = parsed;
+  const maxAgeMs = parsed.maxAgeMs ?? lockMaxAgeMs();
   const stale = age > maxAgeMs || (holder > 0 ? !pidAlive(holder) : age > 10_000);
   if (stale) {
     const reason = age > maxAgeMs
@@ -1109,10 +1124,10 @@ const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 const MAX_TEST_TIMEOUT_MS = 2_147_483_647; // Node --test-timeout 32-bit signed int ceiling
 
 // The test budget handed to the runner's --test-timeout: of one test on Node
-// 24+, of one test FILE on Node 20.11–22; on Node < 20.11 the runner lacks
-// --test-timeout and falls back to bare --test, so the knob scales only the
-// whole-run spawn budget. Unset keeps 15000. Judge mode (`verify`) meets
-// slower suites with this knob.
+// 24+, of one test FILE on Node 20.11–20.x and 21.2–22; on older Nodes without
+// --test-timeout (Node < 20.11, 21.0–21.1) it falls back to bare --test, so the
+// knob scales only the whole-run spawn budget. Unset keeps 15000. Judge mode
+// (`verify`) meets slower suites with this knob.
 function testTimeoutMs() {
   const raw = process.env.I2P_TEST_TIMEOUT_MS;
   if (raw === undefined) return 15_000;
@@ -1671,12 +1686,12 @@ async function loadMarker(projectDir = process.cwd()) {
 async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}) {
   const lockPath = projectLockPath(projectDir);
   const deadline = Date.now() + waitMs;
-  const maxAgeMs = lockMaxAgeMs();
+  const ownMaxAgeMs = lockMaxAgeMs();
   let announced = false;
   let transient = 0;
   for (;;) {
     try {
-      await writeFile(lockPath, String(process.pid), { flag: 'wx' });
+      await writeFile(lockPath, `${process.pid} ${ownMaxAgeMs}`, { flag: 'wx' });
       break;
     } catch (err) {
       // Windows: creating a file another process is deleting fails with
@@ -1706,7 +1721,8 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
     const before = await stat(lockPath).catch(gone);
     const seen = await readFile(lockPath, 'utf8').catch(gone);
     if ((!before || seen === null) && !unreadable) continue;
-    const holder = Number(seen);
+    const { holder, maxAgeMs: holderMaxAgeMs } = parseLockContent(seen);
+    const maxAgeMs = holderMaxAgeMs ?? ownMaxAgeMs;
     const age = before ? Date.now() - before.mtimeMs : 0;
     // An empty file is a holder between create and write — stale only if old.
     // Past maxAgeMs any lock is stale: a recycled pid can look alive.
