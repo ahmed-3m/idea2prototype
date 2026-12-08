@@ -910,7 +910,8 @@ async function checkRouteExports(projectDir, marker) {
       continue;
     }
     const stripped = stripJsCommentsAndStrings(text);
-    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped);
+    // Third alternative: `export { default }` re-exports, including default among neighbor specifiers.
+    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped) || /\bexport\s*\{(?:[^}]*?,\s*)*\s*\bdefault\s*(?:,|\})/.test(stripped);
     if (!hasDefault) missing.push(file);
   }
   if (!missing.length) {

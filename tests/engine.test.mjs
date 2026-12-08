@@ -3492,6 +3492,46 @@ test('route contract: doctor warns when a route file has no default export', { t
   assert.equal(bareCheck.detail, 'no route files');
 });
 
+// REGRESSION: `export { default } from '../lib/real.mjs'` is a real default at
+// runtime, but route-exports only recognized `export default` and
+// `export { x as default }`, so doctor warned "no default export". A comment,
+// a string, and `export { default as foo }` still have no default export.
+test('route contract: doctor accepts a re-exported default and the server serves it', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await mkdir(join(projectDir, 'lib'));
+  await writeFile(
+    join(projectDir, 'lib', 'real.mjs'),
+    "export default { path: '/api/passed', methods: { GET: async () => [200, { who: 'passed' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'passthrough.mjs'),
+    "export { default } from '../lib/real.mjs';\n",
+  );
+  const doc = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout);
+  const check = doc.checks.find((c) => c.name === 'route-exports');
+  assert.ok(check, 'route-exports check missing');
+  assert.equal(check.status, 'pass', JSON.stringify(check));
+  assert.equal(check.detail, 'every route file has a default export');
+
+  const { probes } = await serveProbes(projectDir, ['/api/passed']);
+  assert.deepEqual(byPath(probes)['/api/passed'].body, { who: 'passed' });
+
+  await writeFile(
+    join(projectDir, 'routes', 'renamed.mjs'),
+    [
+      "// export { default } from '../lib/real.mjs'",
+      "export const example = 'export { default } from \"../lib/real.mjs\"';",
+      "export { default as foo } from '../lib/real.mjs';",
+      '',
+    ].join('\n'),
+  );
+  const renamed = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout)
+    .checks.find((c) => c.name === 'route-exports');
+  assert.equal(renamed.status, 'warn');
+  assert.equal(renamed.detail, 'routes/renamed.mjs has no default export');
+});
+
 // REGRESSION: the api loader is separate code. Same missing-path case, and
 // GET / lists routes without the bad object.
 test('route contract: the api server skips a routeless object and keeps serving', { timeout: 180_000 }, async (t) => {
