@@ -52,3 +52,31 @@ test('demo route: preflight 204 and simple GET carries CORS headers', async () =
     assert.equal(body.pong, true);
   });
 });
+
+const CREDENTIALS_WILDCARD = 'cors({ credentials: true }) needs an explicit origin — browsers reject "*" together with access-control-allow-credentials';
+
+test('cors({ credentials: true }) throws when the origin would be "*"', () => {
+  assert.throws(() => cors({ credentials: true }), { name: 'Error', message: CREDENTIALS_WILDCARD });
+  assert.throws(() => cors({ credentials: true, origin: ['*'] }), { name: 'Error', message: CREDENTIALS_WILDCARD });
+});
+
+test('cors({ credentials: true, origin }) reflects that origin and allows credentials', async () => {
+  const wrapped = cors({ credentials: true, origin: 'https://app.example' })(
+    async () => [200, { ok: true }],
+  );
+  const [, , headers] = await wrapped({ req: { method: 'GET', headers: { origin: 'https://app.example' } } });
+  assert.equal(headers['access-control-allow-origin'], 'https://app.example');
+  assert.equal(headers['access-control-allow-credentials'], 'true');
+});
+
+test('cors(): allowlist with credentials reflects a match and omits both headers when unmatched', async () => {
+  const wrapped = cors({ credentials: true, origin: ['https://a.example', 'https://b.example'] })(
+    async () => [200, { ok: true }],
+  );
+  const matched = await wrapped({ req: { method: 'GET', headers: { origin: 'https://a.example' } } });
+  assert.equal(matched[2]['access-control-allow-origin'], 'https://a.example');
+  assert.equal(matched[2]['access-control-allow-credentials'], 'true');
+  const stranger = await wrapped({ req: { method: 'GET', headers: { origin: 'https://evil.example' } } });
+  assert.ok(!('access-control-allow-origin' in stranger[2]));
+  assert.ok(!('access-control-allow-credentials' in stranger[2]));
+});

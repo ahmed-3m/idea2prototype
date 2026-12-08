@@ -20,6 +20,11 @@ export function cors({
   maxAge = 86_400,
   credentials = false,
 } = {}) {
+  // Browsers reject "*" with access-control-allow-credentials, so fail here
+  // instead of emitting a header pair that silently never works.
+  if (credentials && (origin === '*' || (Array.isArray(origin) && origin.includes('*')))) {
+    throw new Error('cors({ credentials: true }) needs an explicit origin — browsers reject "*" together with access-control-allow-credentials');
+  }
   const allowOrigin = (requestOrigin) => {
     if (Array.isArray(origin)) return origin.includes(requestOrigin) ? requestOrigin : null;
     return origin;
@@ -28,13 +33,13 @@ export function cors({
     'access-control-allow-methods': methods,
     'access-control-allow-headers': headers,
     'access-control-max-age': String(maxAge),
-    ...(credentials ? { 'access-control-allow-credentials': 'true' } : {}),
   };
   return (handler) => async (ctx) => {
     const allowed = allowOrigin(ctx.req.headers.origin);
     const corsHeaders = {
       ...baseHeaders,
       ...(allowed ? { 'access-control-allow-origin': allowed } : {}),
+      ...(credentials && allowed ? { 'access-control-allow-credentials': 'true' } : {}),
       vary: 'Origin',
     };
     if (ctx.req.method === 'OPTIONS') return [204, null, corsHeaders];

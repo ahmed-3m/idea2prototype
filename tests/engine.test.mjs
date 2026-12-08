@@ -522,7 +522,34 @@ test('add cors keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'cors' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /6 tests passed/); // 3 web + 3 cors
+  assert.match(stdout, /9 tests passed/); // 3 web + 6 cors
+});
+
+// REGRESSION: cors({ credentials: true }) with the default origin '*' used to
+// import cleanly, so check PASSed while browsers rejected the header pair.
+// The wrapper throws at call time, so the route fails at import and the
+// syntax step names the file.
+test('cors credentials with wildcard origin fails check at import', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { feature: 'cors' });
+  await writeFile(join(projectDir, 'routes', 'creds.mjs'), [
+    "import { cors } from './cors.mjs';",
+    'cors({ credentials: true });',
+    'export default {',
+    "  path: '/api/open',",
+    '  methods: { GET: async () => [200, { ok: true }] },',
+    '};',
+    '',
+  ].join('\n'));
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/creds.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/creds.mjs: import failed: cors({ credentials: true }) needs an explicit origin — browsers reject "*" together with access-control-allow-credentials',
+  ]);
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
 });
 
 test('add sse keeps the web project green', async (t) => {
