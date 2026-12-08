@@ -2428,7 +2428,11 @@ async function runnerBoundsTheWholeFile(t) {
     timeout: 30_000,
     env,
   });
-  return /test timed out after 300ms/.test(`${res.stdout ?? ''}${res.stderr ?? ''}`);
+  const out = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+  if (res.error) throw new Error(`whole-file timeout probe failed: ${res.error.message}`);
+  if (/test timed out after 300ms/.test(out)) return true;
+  if (res.status === 0 || /: bad option: --test-timeout\b/.test(res.stderr ?? '')) return false;
+  throw new Error(`inconclusive whole-file timeout probe (status=${res.status}): ${out}`);
 }
 
 test('tests that pass and then keep the process alive are diagnosed as a leaked handle or a slow suite', { timeout: 60_000 }, async (t) => {
@@ -2535,6 +2539,90 @@ test('a dash-led test file is still the file when the runner times it out', { ti
   const step = testsStep(err);
   const got = JSON.stringify({ detail: step.detail, notes: step.notes });
   assert.equal(got, JSON.stringify(LEAK_BY_RUNNER('-x.test.mjs')));
+});
+
+// Review of Loop F4 (CodeRabbit): Node's --test-timeout rejects values above
+// INT32_MAX (2147483647) with ERR_OUT_OF_RANGE, even though the spawn budget
+// caps at 30 minutes. Reject out-of-range values up front with a clear message.
+test('I2P_TEST_TIMEOUT_MS rejects values above the runner 32-bit timeout limit', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-maxbudget-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
+  await assert.rejects(
+    i2p(['verify'], { cwd: dir, env: { ...process.env, I2P_TEST_TIMEOUT_MS: '2147483648' } }),
+    (err) => /I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100 \(max 2147483647\)/.test(`${err.stderr}\n${err.message}`),
+    '2147483648 must be rejected before spawning node --test',
+  );
+});
+
+// Review of Loop F4 (Cursor Bugbot + CodeRabbit): matching TAP entry titles by
+// endsWith misclassified a test whose title ends with a test filename as a
+// file-level entry, hiding the failure behind the timeout verdict.
+test('a failing test whose title ends with a test filename is still reported', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-suffixtitle-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), [
+    "import test from 'node:test';",
+    "test('renders a.test.mjs', () => { throw new Error('boom'); });",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
+  assert.ok(step.notes.includes('renders a.test.mjs'), `notes: ${JSON.stringify(step.notes)}`);
+});
+
+// Review of Loop F4 (Cursor Bugbot): a top-level throw emits only a file-level
+// `not ok` with failureType testCodeFailure. Filtering out all file-matching
+// entries hid the crash behind a later file's timeout or leaked-handle verdict.
+test('a top-level crash in one test file is not hidden when another file times out', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-topcrash-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a-crash.test.mjs'), "throw new Error('top boom');\n");
+  await writeFile(join(dir, 'b-hang.test.mjs'), [
+    "import test from 'node:test';",
+    "test('ok', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
+  assert.ok(
+    step.notes.some((n) => /a-crash\.test\.mjs/.test(n)),
+    `expected a-crash.test.mjs in notes: ${JSON.stringify(step.notes)}`,
+  );
+});
+
+// Review of Loop F4 (Cursor Bugbot): endsWith matched ba.test.mjs against the
+// earlier file a.test.mjs and blamed the wrong file in the timeout verdict.
+test('a file whose name ends with another test file name blames the timed-out file', { timeout: 60_000 }, async (t) => {
+  if (!(await runnerBoundsTheWholeFile(t))) return t.skip('this Node does not bound a test file as a whole');
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-suffixfile-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'a.test.mjs'), "import test from 'node:test';\ntest('fast', () => {});\n");
+  await writeFile(join(dir, 'ba.test.mjs'), [
+    "import test from 'node:test';",
+    "test('passes then leaks', () => {});",
+    'setInterval(() => {}, 1000);',
+    '',
+  ].join('\n'));
+  const err = await i2p(['verify', '--json'], {
+    cwd: dir,
+    env: { ...process.env, I2P_TEST_TIMEOUT_MS: '1000' },
+  }).then(() => null, (e) => e);
+  assert.ok(err, 'must fail');
+  const step = testsStep(err);
+  assert.match(step.detail, /^2 tests passed, but ba\.test\.mjs never finished /, `detail: ${step.detail}`);
 });
 
 test('verify returns by itself when close works but a timer stays running', async (t) => {

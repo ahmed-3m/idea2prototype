@@ -1035,6 +1035,8 @@ async function discoverTestFiles(projectDir) {
 
 const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 
+const MAX_TEST_TIMEOUT_MS = 2_147_483_647; // Node --test-timeout 32-bit signed int ceiling
+
 // The test budget handed to the runner's --test-timeout: of one test on Node
 // 24+, of one test FILE on Node 20.11–22; on Node < 20.11 the runner lacks
 // --test-timeout and falls back to bare --test, so the knob scales only the
@@ -1043,18 +1045,20 @@ const TEST_OUTPUT_CAP = 256 * 1024 * 1024;
 function testTimeoutMs() {
   const raw = process.env.I2P_TEST_TIMEOUT_MS;
   if (raw === undefined) return 15_000;
-  if (!/^\d+$/.test(raw) || Number(raw) < 100) {
-    die('I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100');
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || n < 100 || n > MAX_TEST_TIMEOUT_MS) {
+    die(`I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100 (max ${MAX_TEST_TIMEOUT_MS})`);
   }
-  return Number(raw);
+  return n;
 }
 
 // Lenient twin of testTimeoutMs() for lock lifetimes and doctor: never dies on
 // an invalid env value (stepTests owns that rejection).
 function intendedTimeoutMs() {
   const raw = process.env.I2P_TEST_TIMEOUT_MS;
-  if (raw === undefined || !/^\d+$/.test(raw) || Number(raw) < 100) return 15_000;
-  return Number(raw);
+  const n = Number(raw);
+  if (raw === undefined || !/^\d+$/.test(raw) || n < 100 || n > MAX_TEST_TIMEOUT_MS) return 15_000;
+  return n;
 }
 
 // Spawn budget around the whole suite. t = test budget, n = test files.
@@ -1147,12 +1151,29 @@ async function stepTests(projectDir, syntaxPassed) {
       notes: ['quiet the logging in the tests (console.log in a hot loop?) and re-run'],
     };
   }
-  // Top-level `ok N - <file>` lines are per-FILE results; count tests only.
-  // The TAP reporter doubles the backslashes of an absolute Windows path
-  // (`D:\\tmp\\…\\-x.test.mjs`), so fold those before comparing.
+  // Top-level `ok N - <file>` / `not ok N - <file>` lines can represent a whole
+  // file (e.g. a file-level timeout on Node 20.11–22, or a top-level crash).
+  // Match each discovered test file's exact relative or absolute path — never a
+  // bare suffix, which collides `ba.test.mjs` with `a.test.mjs` and treats a
+  // test titled "renders a.test.mjs" as a file result. The TAP reporter doubles
+  // backslashes in absolute Windows paths (`D:\\tmp\\…\\-x.test.mjs`), so fold
+  // those before lookup.
   const slash = (text) => text.trim().replaceAll('\\\\', '\\').replaceAll('\\', '/');
-  const filePaths = fileArgs.map(slash);
-  const fileIndexOf = (name) => filePaths.findIndex((f) => slash(name).endsWith(f)); // -1: a test
+  const normPath = (text) => (process.platform === 'win32' ? slash(text).toLowerCase() : slash(text));
+  const fileIndexByPath = new Map();
+  let realProjectDir = projectDir;
+  try { realProjectDir = realpathSync(projectDir); } catch {}
+  for (let i = 0; i < testFiles.length; i++) {
+    for (const candidate of [
+      fileArgs[i],
+      testFiles[i],
+      resolve(projectDir, testFiles[i]),
+      resolve(realProjectDir, testFiles[i]),
+    ]) {
+      fileIndexByPath.set(normPath(candidate), i);
+    }
+  }
+  const fileIndexOf = (name) => fileIndexByPath.get(normPath(name)) ?? -1; // -1: a test
   const countTap = (re) => [...out.matchAll(re)].filter((m) => fileIndexOf(m[1]) === -1).length;
   // A `not ok` entry with the indented YAML block the TAP reporter prints
   // under it. The block says why: the test's own error, or the runner.
@@ -1160,6 +1181,10 @@ async function stepTests(projectDir, syntaxPassed) {
   const runnerDidIt = (block) => /^ {2}failureType: '(?:testTimeoutFailure|cancelledByParent)'$/m.test(block);
   const passed = countTap(/^ok \d+ - (.+)$/gm);
   const failed = countTap(/^not ok \d+ - (.+)$/gm);
+  // Real failures include both test failures AND top-level file crashes
+  // (`failureType: 'testCodeFailure'` on the file itself) — only entries the
+  // runner itself timed out or cancelled are excluded.
+  const failedForReal = failuresTap().filter(([, , block]) => !runnerDidIt(block)).length;
   // The runner reports its own --test-timeout on the TEST (Node 24 and newer)
   // or on the whole FILE (Node 20.11–22: `not ok N - <file>`, even when
   // every test in it had passed — there the budget bounds all of a file's
@@ -1176,7 +1201,7 @@ async function stepTests(projectDir, syntaxPassed) {
   // causes look the same from here, so name both: a leaked handle (timer,
   // socket, or server) keeps the process open after the last passing test, or
   // the suite was slower than the bound that fired.
-  if (cut && passed > 0 && failed === 0) {
+  if (cut && passed > 0 && failed === 0 && failedForReal === 0) {
     const count = `${passed} test${passed === 1 ? '' : 's'} passed, but`;
     const more = timedOutFiles.length > 3 ? ` (+${timedOutFiles.length - 3} more)` : '';
     const [detail, notes] = spawnCut
@@ -1196,12 +1221,11 @@ async function stepTests(projectDir, syntaxPassed) {
       ];
     return { name: 'tests', status: 'fail', detail, notes };
   }
-  // A failing test is the news even when a bound then ended the run: a test
-  // that throws before closing its server or timer leaves a failure AND an
-  // open handle behind. Only a run with nothing else to report gets the bare
-  // timeout verdict — a test the runner itself timed out or cancelled is not
-  // news, it is the timeout.
-  const failedForReal = failuresTap().filter(([, name, block]) => fileIndexOf(name) === -1 && !runnerDidIt(block)).length;
+  // A failing test (or a file that crashed at top level) is the news even when
+  // a bound then ended the run: a test that throws before closing its server or
+  // timer leaves a failure AND an open handle behind. Only a run with nothing
+  // else to report gets the bare timeout verdict — a test or file the runner
+  // itself timed out or cancelled is not news, it is the timeout.
   if (failedForReal === 0 && (spawnCut || runnerTimedOut !== undefined)) {
     return {
       name: 'tests',
@@ -1226,9 +1250,9 @@ async function stepTests(projectDir, syntaxPassed) {
     return { name: 'tests', status: 'pass', detail: `${ran} tests passed (${testFiles.length} ${fileWord})` };
   }
   // A file the runner timed out is a bound, not a failing test.
-  const notes = [...out.matchAll(/^not ok \d+ - (.+)$/gm)]
-    .map((m) => m[1])
-    .filter((name) => !timedOutFiles.includes(fileIndexOf(name)))
+  const notes = failuresTap()
+    .filter(([, name, block]) => !(timedOutFiles.includes(fileIndexOf(name)) && runnerDidIt(block)))
+    .map(([, name]) => name)
     .slice(0, cut ? 2 : 3);
   const runnerError = /^# (Error:.*)$/m.exec(out)?.[1];
   if (runnerError) notes.unshift(runnerError);
@@ -1236,8 +1260,9 @@ async function stepTests(projectDir, syntaxPassed) {
   if (!notes.length && res.error) notes.push(String(res.error.message ?? res.error));
   if (!notes.length) notes.push(firstMeaningfulLine(out));
   // A run cut short prints no summary: count what the TAP reported before it.
-  const failCount = counts.fail ?? (failed || '?');
-  const ran = counts.tests ?? (passed + failed || '?');
+  const realFailTotal = Math.max(failed, failedForReal);
+  const failCount = counts.fail ?? (realFailTotal || '?');
+  const ran = counts.tests ?? (passed + realFailTotal || '?');
   return {
     name: 'tests',
     status: 'fail',
