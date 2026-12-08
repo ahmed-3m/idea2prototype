@@ -151,6 +151,12 @@ test('validate(): a bad schema throws, naming the field and the four tags', () =
     () => validate({ count: 'x' }, { count: 'string??' }),
     { message: `invalid validation schema: field "count" has tag "string??" — ${tags}` },
   );
+  // A tag JSON.stringify cannot serialize (BigInt) still throws the schema
+  // error naming the field — not the serializer's own TypeError.
+  assert.throws(
+    () => validate({ count: 1 }, { count: 1n }),
+    { message: `invalid validation schema: field "count" has tag 1 — ${tags}` },
+  );
   for (const schema of [null, []]) {
     assert.throws(
       () => validate({ count: 1 }, schema),
@@ -163,6 +169,11 @@ test('validated(): a bad schema throws when the wrapper is created', () => {
   assert.throws(
     () => validated({ count: 'integer' }),
     { message: 'invalid validation schema: field "count" has tag "integer" — use one of string, number, boolean, array, optionally ending in "?"' },
+  );
+  // Same pin on this entry point: the schema error, never the serializer's.
+  assert.throws(
+    () => validated({ count: 1n }),
+    { message: 'invalid validation schema: field "count" has tag 1 — use one of string, number, boolean, array, optionally ending in "?"' },
   );
   const wrapped = validated({ count: 'number?' });
   assert.equal(typeof wrapped, 'function');

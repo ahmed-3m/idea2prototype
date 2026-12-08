@@ -51,8 +51,17 @@ function checkSchema(schema) {
   for (const [key, tag] of Object.entries(schema)) {
     const type = typeof tag === 'string' && tag.endsWith('?') ? tag.slice(0, -1) : tag;
     if (typeof tag !== 'string' || (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'array')) {
+      // JSON.stringify itself throws on a BigInt or circular tag, and that
+      // TypeError would mask this diagnostic — fall back to String() so the
+      // field and the supported tags always reach the error.
+      let shown;
+      try {
+        shown = JSON.stringify(tag);
+      } catch {
+        shown = String(tag);
+      }
       throw new Error(
-        `invalid validation schema: field "${key}" has tag ${JSON.stringify(tag)} — use one of string, number, boolean, array, optionally ending in "?"`,
+        `invalid validation schema: field "${key}" has tag ${shown} — use one of string, number, boolean, array, optionally ending in "?"`,
       );
     }
   }
