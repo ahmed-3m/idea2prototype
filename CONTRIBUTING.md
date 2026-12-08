@@ -5,7 +5,7 @@ PRs welcome — especially new templates and features. The bar is simple: **the 
 ## Adding a feature (`add <name>`)
 
 1. Create `skills/idea2prototype/templates/features/<name>/route.tmpl.mjs` (+ `test.tmpl.mjs`).
-   - Route contract: default-export `{ path, methods }`; handlers receive `ctx = { url, params, req, res, body, rawBody }` and return `[status, payload, headers?]`. Buffer payloads are sent raw with your content-type.
+   - Route contract: default-export `{ path, methods }`; handlers receive `ctx = { url, params, req, res, body, rawBody }` and return `[status, payload, headers?]`. Buffer payloads are sent raw with your content-type. `check` fails its syntax step on a route object that breaks the contract and names the file; the servers skip such an object and keep serving the other routes.
    - Tests must cover the happy path plus one validation/failure case, and use `try/finally` around `app.close()` (a leaked server hangs the runner).
 2. Register it in the `FEATURES` map in `skills/idea2prototype/scripts/idea2prototype.mjs` (files mapping + summary lines).
 3. Add an engine test in `tests/engine.test.mjs`: scaffold → `add <name>` → `check` must PASS.

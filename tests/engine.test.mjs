@@ -2046,6 +2046,7 @@ test('doctor on a clean web scaffold exits 0 with all checks present and no warn
   assert.match(stdout, /gitignore\s+PASS/);
   assert.match(stdout, /spec\s+PASS/);
   assert.match(stdout, /routes-vs-manifest\s+PASS/);
+  assert.match(stdout, /route-exports\s+PASS/);
   assert.doesNotMatch(stdout, /stores\s+WARN/);
   assert.doesNotMatch(stdout, /lock\s+WARN/);
 
@@ -2055,9 +2056,9 @@ test('doctor on a clean web scaffold exits 0 with all checks present and no warn
   // macOS getcwd() canonicalizes /var -> /private/var, so compare real paths
   assert.equal(doc.project, realpathSync(projectDir));
   assert.ok(Array.isArray(doc.checks));
-  assert.equal(doc.checks.length, 9);
+  assert.equal(doc.checks.length, 10);
   const names = doc.checks.map((c) => c.name);
-  assert.deepEqual(names, ['node', 'marker', 'engine', 'lock', 'stores', 'check-script', 'gitignore', 'spec', 'routes-vs-manifest']);
+  assert.deepEqual(names, ['node', 'marker', 'engine', 'lock', 'stores', 'check-script', 'gitignore', 'spec', 'routes-vs-manifest', 'route-exports']);
   assert.ok(doc.checks.every((c) => c.status === 'pass'));
 });
 
@@ -2599,4 +2600,346 @@ test('doctor warns when .gitignore is missing and passes one that omits data/', 
   const present = await i2p(['doctor'], { cwd: projectDir });
   assert.match(present.stdout, /gitignore\s+PASS\s+\.gitignore present/);
   assert.doesNotMatch(present.stdout, /gitignore\s+WARN/);
+});
+
+// ---------------------------------------------------------------------------
+// Route contract: a bad route object fails syntax BY NAME and is skipped
+// at startup, so the other routes keep serving.
+// ---------------------------------------------------------------------------
+
+async function checkJson(projectDir) {
+  const err = await i2p(['check', '--json'], { cwd: projectDir }).then(() => null, (e) => e);
+  assert.ok(err, 'check must exit non-zero');
+  return JSON.parse(err.stdout);
+}
+
+function stepNamed(report, name) {
+  const step = report.steps.find((s) => s.name === name);
+  assert.ok(step, `missing step ${name}`);
+  return step;
+}
+
+// Fresh child, cwd = the scaffold. Imports server.mjs, start(0), probes, closes.
+async function serveProbes(projectDir, paths) {
+  const script = [
+    "const { start } = await import('./server.mjs');",
+    'const app = await start(0);',
+    'try {',
+    '  const out = [];',
+    `  for (const path of ${JSON.stringify(paths)}) {`,
+    '    const res = await fetch(`http://127.0.0.1:${app.port}${path}`);',
+    '    const text = await res.text();',
+    '    let body;',
+    '    try { body = JSON.parse(text); } catch { body = text; }',
+    '    out.push({ path, status: res.status, body });',
+    '  }',
+    '  console.log(JSON.stringify(out));',
+    '} finally { await app.close(); }',
+  ].join('\n');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env,
+  });
+  assert.equal(res.status, 0, `probe exited ${res.status}\nstderr: ${res.stderr}\nstdout: ${res.stdout}`);
+  const probes = JSON.parse(res.stdout);
+  return { probes, stderr: res.stderr ?? '' };
+}
+
+function byPath(probes) {
+  return Object.fromEntries(probes.map((p) => [p.path, p]));
+}
+
+function stderrLines(stderr) {
+  return stderr.split(/\r?\n/).filter((line) => line.trim() !== '');
+}
+
+// REGRESSION: a route with no path string. check names the file; the server
+// still serves health and todos.
+test('route contract: missing path fails syntax by name and the other routes still serve', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
+  await writeFile(
+    join(projectDir, 'routes', 'bad.mjs'),
+    'export default { methods: { GET: async () => [200, { bad: true }] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/bad.mjs');
+  assert.ok(syntax.notes.includes('routes/bad.mjs: skipped — route object has no path string'));
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health', '/api/todos', '/api/nope']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].status, 200);
+  assert.equal(got['/api/todos'].status, 200);
+  assert.equal(got['/api/nope'].status, 404);
+  assert.deepEqual(
+    stderrLines(stderr).filter((line) => line.startsWith('routes/')),
+    ['routes/bad.mjs: skipped — route object has no path string'],
+  );
+});
+
+// REGRESSION: a route file that throws at import. The server starts anyway.
+test('route contract: a throwing route file fails syntax by name and the server still starts', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
+  await writeFile(join(projectDir, 'routes', 'broken.mjs'), "throw new Error('boom at import');\n");
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/broken.mjs');
+  assert.deepEqual(syntax.notes, ['routes/broken.mjs: import failed: boom at import']);
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health', '/api/todos']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].status, 200);
+  assert.equal(got['/api/todos'].status, 200);
+  assert.deepEqual(stderrLines(stderr), ['routes/broken.mjs: skipped — import failed: boom at import']);
+});
+
+// REGRESSION: rules 4, 6 and 7. A non-function handler drops the WHOLE route.
+test('route contract: non-object, missing methods, and non-function handler are each named and skipped', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'a-object.mjs'), "export default 'not a route';\n");
+  await writeFile(join(projectDir, 'routes', 'b-no-methods.mjs'), "export default { path: '/api/y' };\n");
+  await writeFile(
+    join(projectDir, 'routes', 'c-handler.mjs'),
+    "export default { path: '/api/z', methods: { GET: async () => [200, { z: 1 }], POST: 'nope' } };\n",
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/a-object.mjs, routes/b-no-methods.mjs, routes/c-handler.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/a-object.mjs: skipped — route is not an object',
+    'routes/b-no-methods.mjs: skipped — methods is not an object',
+    'routes/c-handler.mjs: skipped — POST handler is not a function',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/z']);
+  assert.equal(byPath(probes)['/api/z'].status, 404);
+});
+
+// REGRESSION: "/api/dup" and "api/dup" share matchRoute's key. The later file
+// is the defect; the first declaration still serves, and the loader is silent.
+test('route contract: duplicate paths fail syntax and the first declaration serves', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-dup.mjs'),
+    "export default { path: '/api/dup', methods: { GET: async () => [200, { who: 'a-dup' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'b-dup.mjs'),
+    "export default { path: 'api/dup', methods: { GET: async () => [200, { who: 'b-dup' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/a-dup.mjs, routes/b-dup.mjs');
+  assert.deepEqual(syntax.notes, ['routes/a-dup.mjs and routes/b-dup.mjs both declare "/api/dup"']);
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/dup']);
+  assert.deepEqual(byPath(probes)['/api/dup'].body, { who: 'a-dup' });
+  assert.equal(stderr.trim(), '');
+});
+
+// REGRESSION: the matcher reads every ":name" segment as one wildcard, so
+// "/api/users/:id" and "/api/users/:name" compete for the same requests and
+// the later file can never answer. check used to PASS both.
+test('route contract: paths that differ only in a parameter name are one route to the server — the shadowed file is named', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-id.mjs'),
+    "export default { path: '/api/users/:id', methods: { GET: async () => [200, { who: 'id' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'b-name.mjs'),
+    "export default { path: '/api/users/:name', methods: { GET: async () => [200, { who: 'name' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/b-name.mjs, routes/a-id.mjs');
+  assert.deepEqual(syntax.notes, ['routes/b-name.mjs is shadowed by routes/a-id.mjs: "/api/users/:name" matches the same requests as "/api/users/:id"']);
+
+  const { probes } = await serveProbes(projectDir, ['/api/users/42']);
+  assert.deepEqual(byPath(probes)['/api/users/42'].body, { who: 'id' });
+});
+
+// REGRESSION: the lint imports project code into the engine's own process, and
+// stdout is the report. A route file that prints while loading used to make
+// `check --json` unparseable — in the very case the lint exists for.
+test('route contract: a route file that prints at import cannot break check --json', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-chatty.mjs'),
+    [
+      "console.log('chatty route: loading');",
+      "export default { path: '/api/chatty', methods: { GET: async () => [200, { chatty: true }] } };",
+      '',
+    ].join('\n'),
+  );
+  await writeFile(join(projectDir, 'routes', 'b-bad.mjs'), 'export default { methods: { GET: async () => [200, {}] } };\n');
+  const err = await i2p(['check', '--json'], { cwd: projectDir }).then(() => null, (e) => e);
+  assert.ok(err, 'check must exit non-zero');
+  const syntax = stepNamed(JSON.parse(err.stdout), 'syntax'); // JSON.parse throws on a corrupted stdout
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/b-bad.mjs');
+  assert.match(err.stderr, /chatty route: loading/);
+});
+
+// PIN: a module with only named exports is a helper. check PASSes — today's
+// behaviour, and this passes on the unmodified code too.
+test('route contract: a named-export helper still passes check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'helper.mjs'), 'export function help() { return 1; }\n');
+  const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(stdout).status, 'PASS');
+});
+
+// REGRESSION: doctor names a helper with no default export. A scaffold whose
+// route files all default-export passes route-exports (a bare `new` has no
+// routes/*.mjs, so that case is 'no route files').
+test('route contract: doctor warns when a route file has no default export', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'helper.mjs'), 'export function help() { return 1; }\n');
+  const doc = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout);
+  assert.equal(doc.status, 'WARN');
+  const check = doc.checks.find((c) => c.name === 'route-exports');
+  assert.ok(check, 'route-exports check missing');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/helper.mjs has no default export');
+  assert.deepEqual(check.notes, ['a module with only named exports is a helper the loader skips']);
+
+  const clean = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
+  const cleanDoc = JSON.parse((await i2p(['doctor', '--json'], { cwd: clean })).stdout);
+  const cleanCheck = cleanDoc.checks.find((c) => c.name === 'route-exports');
+  assert.equal(cleanCheck.status, 'pass');
+  assert.equal(cleanCheck.detail, 'every route file has a default export');
+
+  const bare = await scaffold(t, {});
+  const bareDoc = JSON.parse((await i2p(['doctor', '--json'], { cwd: bare })).stdout);
+  const bareCheck = bareDoc.checks.find((c) => c.name === 'route-exports');
+  assert.equal(bareCheck.status, 'pass');
+  assert.equal(bareCheck.detail, 'no route files');
+});
+
+// REGRESSION: the api loader is separate code. Same missing-path case, and
+// GET / lists routes without the bad object.
+test('route contract: the api server skips a routeless object and keeps serving', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, { template: 'api', feature: 'api-crud', resource: 'todos' });
+  await writeFile(
+    join(projectDir, 'routes', 'bad.mjs'),
+    'export default { methods: { GET: async () => [200, { bad: true }] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/bad.mjs');
+  assert.ok(syntax.notes.includes('routes/bad.mjs: skipped — route object has no path string'));
+  assert.equal(stepNamed(report, 'tests').status, 'skip');
+  assert.equal(stepNamed(report, 'boot').status, 'skip');
+
+  const { probes, stderr } = await serveProbes(projectDir, ['/api/health', '/api/todos', '/']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].status, 200);
+  assert.equal(got['/api/todos'].status, 200);
+  assert.equal(got['/'].status, 200);
+  assert.deepEqual(got['/'].body.routes, ['/api/health', '/api/todos', '/api/todos/:id']);
+  assert.deepEqual(
+    stderrLines(stderr).filter((line) => line.startsWith('routes/')),
+    ['routes/bad.mjs: skipped — route object has no path string'],
+  );
+});
+
+// PIN: a project without a marker is not judged against the route contract.
+// Passes on the unmodified code too.
+test('route contract: verify ignores route shape when the project has no marker', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-nomarker-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await writeFile(join(dir, 'ok.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\n");
+  await mkdir(join(dir, 'routes'));
+  await writeFile(join(dir, 'routes', 'odd.mjs'), "export default 'not a route';\n");
+  const { stdout } = await i2p(['verify', '--json'], { cwd: dir });
+  const syntax = JSON.parse(stdout).steps.find((s) => s.name === 'syntax');
+  assert.equal(syntax.status, 'pass');
+});
+
+// PIN: only the server templates load routes/*.mjs. In a cli, worker or
+// library project such a folder is the project's own — check must not judge
+// it against the route contract, and doctor has nothing to look for there.
+// On the unmodified code check passes too (there was no lint); the doctor
+// half needs the route-exports check this commit adds.
+test('route contract: a template without a route loader is not judged — its own routes/ folder passes check', { timeout: 180_000 }, async (t) => {
+  for (const template of ['cli', 'worker', 'library']) {
+    const projectDir = await scaffold(t, { template });
+    await mkdir(join(projectDir, 'routes'));
+    await writeFile(join(projectDir, 'routes', 'mine.mjs'), 'export const table = {};\n');
+    const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+    const report = JSON.parse(stdout);
+    assert.equal(report.status, 'PASS', `${template}: ${JSON.stringify(report.steps.find((s) => s.name === 'syntax'))}`);
+    const check = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout).checks.find((c) => c.name === 'route-exports');
+    assert.equal(check.status, 'pass', `${template}: ${JSON.stringify(check)}`);
+    assert.equal(check.detail, 'no route loader in this template');
+  }
+});
+
+// PIN: valid shapes stay green — array export, no leading slash, empty methods.
+// Passes on the unmodified code too.
+test('route contract: empty methods and a path without a leading slash still pass check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'shapes.mjs'),
+    [
+      'export default [',
+      "  { path: 'no-leading-slash', methods: {} },",
+      "  { path: '/api/fine', methods: { GET: async () => [200, { fine: true }] } },",
+      '];',
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(stdout).status, 'PASS');
+});
+
+// REGRESSION: a parse failure keeps its own detail. Notes are capped at 3,
+// parse failure first, and the broken file is not imported.
+test('route contract: a parse failure keeps its detail and route notes stay capped at 3', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'syntax.mjs'), 'export default {\n');
+  await writeFile(
+    join(projectDir, 'routes', 'a-array-methods.mjs'),
+    "export default { path: '/api/a', methods: [] };\n",
+  );
+  await writeFile(join(projectDir, 'routes', 'b-no-methods.mjs'), "export default { path: '/api/b' };\n");
+  await writeFile(
+    join(projectDir, 'routes', 'c-bad.mjs'),
+    'export default { methods: { GET: async () => [200, {}] } };\n',
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.match(syntax.detail, /^1\/\d+ files invalid$/);
+  assert.equal(syntax.notes.length, 3);
+  assert.match(syntax.notes[0], /syntax\.mjs/);
+  assert.doesNotMatch(syntax.notes[0], /import failed/);
+  assert.equal(syntax.notes[1], 'routes/a-array-methods.mjs: skipped — methods is not an object');
+  assert.equal(syntax.notes[2], 'routes/b-no-methods.mjs: skipped — methods is not an object');
+  assert.ok(!syntax.notes.some((note) => /syntax\.mjs: import failed/.test(note)));
 });

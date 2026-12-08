@@ -389,6 +389,7 @@ async function runDoctor(projectDir, marker, asJson) {
   checks.push(checkGitignore(projectDir));
   checks.push(await checkSpec(projectDir));
   checks.push(await checkRoutesVsManifest(projectDir, marker));
+  checks.push(await checkRouteExports(projectDir, marker));
 
   const warnCount = checks.filter((c) => c.status === 'warn').length;
   const summary = warnCount > 0 ? 'WARN' : 'PASS';
@@ -687,10 +688,53 @@ async function checkRoutesVsManifest(projectDir, marker) {
   };
 }
 
+// Only the server templates load routes/*.mjs. Elsewhere such a folder is
+// the project's own and is not judged against the route contract.
+const hasRouteLoader = (marker) => marker?.template === 'web' || marker?.template === 'api';
+
+// Static, like every other doctor check: a default export is text, not an
+// import. A module with only named exports is a helper the loader skips.
+async function checkRouteExports(projectDir, marker) {
+  if (!hasRouteLoader(marker)) return { name: 'route-exports', status: 'pass', detail: 'no route loader in this template' };
+  const routesDir = join(projectDir, 'routes');
+  let files = [];
+  try {
+    files = (await readdir(routesDir)).filter((f) => f.endsWith('.mjs')).sort();
+  } catch {
+    files = [];
+  }
+  if (!files.length) return { name: 'route-exports', status: 'pass', detail: 'no route files' };
+  const missing = [];
+  for (const file of files) {
+    let text = '';
+    try {
+      text = await readFile(join(routesDir, file), 'utf8');
+    } catch {
+      missing.push(file);
+      continue;
+    }
+    const hasDefault = /\bexport\s+default\b/.test(text) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(text);
+    if (!hasDefault) missing.push(file);
+  }
+  if (!missing.length) {
+    return { name: 'route-exports', status: 'pass', detail: 'every route file has a default export' };
+  }
+  const notes = ['a module with only named exports is a helper the loader skips'];
+  if (missing.length === 1) {
+    return { name: 'route-exports', status: 'warn', detail: `routes/${missing[0]} has no default export`, notes };
+  }
+  return {
+    name: 'route-exports',
+    status: 'warn',
+    detail: `${missing.length} route files have no default export (${missing.join(', ')})`,
+    notes,
+  };
+}
+
 async function runChecks(projectDir, asJson, mode = 'check') {
   const marker = await readMarker(projectDir); // null for foreign projects (verify mode)
   const steps = [];
-  const syntax = await stepSyntax(projectDir);
+  const syntax = await stepSyntax(projectDir, marker);
   steps.push(syntax);
   const tests = await stepTests(projectDir, syntax.status === 'pass');
   steps.push(tests);
@@ -747,7 +791,110 @@ async function runChecks(projectDir, asJson, mode = 'check') {
   watchdog.unref();
 }
 
-async function stepSyntax(projectDir) {
+// The route contract (AGENTS.md rule 5): an object with a `path` string and
+// a `methods` object of handler functions. Returns why a route cannot be
+// served, or null when it can. Same text as the server templates — a
+// project's server.mjs is user code, so the engine cannot import it.
+function routeDefect(route) {
+  if (!route || typeof route !== 'object' || Array.isArray(route)) return 'route is not an object';
+  if (typeof route.path !== 'string') return 'route object has no path string';
+  if (!route.methods || typeof route.methods !== 'object' || Array.isArray(route.methods)) return 'methods is not an object';
+  for (const [method, handler] of Object.entries(route.methods)) {
+    if (typeof handler !== 'function') return `${method} handler is not a function`;
+  }
+  return null;
+}
+
+// Files a route-contract note names, first-seen order, no duplicates.
+function routeContractDetail(notes) {
+  const named = [];
+  const seen = new Set();
+  for (const note of notes) {
+    for (const match of note.matchAll(/routes\/[^\s/:]+\.mjs/g)) {
+      if (seen.has(match[0])) continue;
+      seen.add(match[0]);
+      named.push(match[0]);
+    }
+  }
+  return `route contract: ${named.join(', ')}`;
+}
+
+// Import project code in THIS process without letting it write into the
+// report: stdout is the verdict (JSON for --json), so whatever the module
+// prints while loading goes to stderr once the import settles.
+async function importQuietly(url) {
+  const write = process.stdout.write;
+  let printed = '';
+  process.stdout.write = (chunk) => {
+    printed += String(chunk);
+    return true;
+  };
+  try {
+    return await withTimeout(import(url), 15_000, 'route import');
+  } finally {
+    process.stdout.write = write;
+    if (printed) process.stderr.write(printed);
+  }
+}
+
+// Import the way the loader does (chdir, then a file URL of cwd) so boot's
+// later import shares the module instance. A file that already failed
+// node --check is not imported again — its parse failure is the report.
+async function routeContractNotes(projectDir, parseFailed) {
+  let names;
+  try {
+    names = (await readdir(join(projectDir, 'routes'))).filter((f) => f.endsWith('.mjs')).sort();
+  } catch {
+    return [];
+  }
+  names = names.filter((f) => !parseFailed.has(f));
+  if (!names.length) return [];
+  const notes = [];
+  const seen = new Map();
+  const previousCwd = process.cwd();
+  process.chdir(projectDir);
+  try {
+    for (const file of names) {
+      let mod;
+      try {
+        mod = await importQuietly(pathToFileURL(join(process.cwd(), 'routes', file)).href);
+      } catch (err) {
+        notes.push(`routes/${file}: import failed: ${String(err?.message ?? err)}`);
+        continue;
+      }
+      const defs = mod.default;
+      if (!defs) continue;
+      for (const route of Array.isArray(defs) ? defs : [defs]) {
+        const defect = routeDefect(route);
+        if (defect) {
+          notes.push(`routes/${file}: skipped — ${defect}`);
+          continue;
+        }
+        // matchRoute reads every ":name" segment as one wildcard, so two paths
+        // that differ only in a parameter's name answer the same requests.
+        const parts = route.path.split('/').filter(Boolean);
+        const key = parts.map((part) => (part.startsWith(':') ? ':' : part)).join('/');
+        const prior = seen.get(key);
+        if (prior) {
+          if (parts.join('/') === prior.parts) {
+            notes.push(prior.file === file
+              ? `routes/${file} declares "${prior.path}" twice`
+              : `routes/${prior.file} and routes/${file} both declare "${prior.path}"`);
+          } else {
+            notes.push(`routes/${file} is shadowed by routes/${prior.file}: "${route.path}" matches the same requests as "${prior.path}"`);
+          }
+          continue;
+        }
+        seen.set(key, { file, path: route.path, parts: parts.join('/') });
+      }
+    }
+  } finally {
+    process.chdir(previousCwd);
+  }
+  return notes;
+}
+
+async function stepSyntax(projectDir, marker) {
   // A directory that cannot be read (permissions) is skipped and counted —
   // it must not abort the verdict with a raw EPERM. The project root is the
   // exception: walking nothing and reporting PASS would certify a project we
@@ -766,10 +913,14 @@ async function stepSyntax(projectDir) {
   }
   const frontendFiles = await collectFrontendFiles(projectDir, skipped);
   const failures = [];
+  const routeParseFailed = new Set();
   for (const file of serverFiles) {
     const res = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' });
     if (res.status !== 0) {
       failures.push(firstMeaningfulLine(res.stderr || res.stdout));
+      const rel = relative(projectDir, file).split(sep).join('/');
+      const base = /^routes\/([^/]+\.mjs)$/.exec(rel);
+      if (base) routeParseFailed.add(base[1]);
     }
   }
   for (const file of frontendFiles) {
@@ -789,9 +940,32 @@ async function stepSyntax(projectDir) {
     detail = `${serverFiles.length} files parse clean`;
   }
   if (unreadable) detail += `, ${unreadable} unreadable director${unreadable === 1 ? 'y' : 'ies'} skipped`;
-  return failures.length
-    ? { name: 'syntax', status: 'fail', detail, notes: failures.slice(0, 3), files: total }
-    : { name: 'syntax', status: 'pass', detail, files: total };
+  // Only a project whose server loads routes/*.mjs is judged against the
+  // route contract: a foreign project (no marker) keeps today's syntax step,
+  // and so does a template without that loader (cli, worker, library), where
+  // a routes/ folder is the project's own.
+  const contractNotes = hasRouteLoader(marker) ? await routeContractNotes(projectDir, routeParseFailed) : [];
+  if (!contractNotes.length) {
+    return failures.length
+      ? { name: 'syntax', status: 'fail', detail, notes: failures.slice(0, 3), files: total }
+      : { name: 'syntax', status: 'pass', detail, files: total };
+  }
+  if (!failures.length) {
+    return {
+      name: 'syntax',
+      status: 'fail',
+      detail: routeContractDetail(contractNotes),
+      notes: contractNotes.slice(0, 3),
+      files: total,
+    };
+  }
+  return {
+    name: 'syntax',
+    status: 'fail',
+    detail,
+    notes: [...failures, ...contractNotes].slice(0, 3),
+    files: total,
+  };
 }
 
 // Browser JS can't take the plain `node --check <file>` path: an .js file

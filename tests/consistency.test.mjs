@@ -152,6 +152,19 @@ test('every JSON store renames through renameWithRetry', async () => {
   }
 });
 
+test('routeDefect text is identical in both servers and the engine', async () => {
+  const extract = (src, where) => {
+    const found = /^function routeDefect\(route\) \{[\s\S]*?^\}/m.exec(src);
+    assert.ok(found, `routeDefect not found in ${where}`);
+    return found[0];
+  };
+  const web = extract(await readFile(join(ROOT, 'skills/idea2prototype/templates/web/server.mjs'), 'utf8'), 'web server');
+  const api = extract(await readFile(join(ROOT, 'skills/idea2prototype/templates/api/server.mjs'), 'utf8'), 'api server');
+  const engine = extract(engineSource, 'engine');
+  assert.equal(web, api);
+  assert.equal(api, engine);
+});
+
 test('the Claude marketplace entry version matches package.json', async () => {
   const packageJson = await readJson(join(ROOT, 'package.json'));
   const marketplace = await readJson(join(ROOT, '.claude-plugin/marketplace.json'));
