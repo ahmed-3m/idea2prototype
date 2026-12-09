@@ -1275,6 +1275,21 @@ test('list --json emits machine-readable templates and features', async () => {
   }
 });
 
+// Below the engine floor the commands used to run silently. Warn once on
+// stderr and still run; check --json stdout stays pure JSON.
+test('a Node below 18.17 warns once on stderr and the command still runs', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.8)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'fake-node-version-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const { stdout, stderr } = await run(process.execPath, ['--import', preload, SCRIPT, 'list', '--json'], { cwd, timeout: 30_000 });
+  assert.equal(JSON.parse(stdout).ok, true);
+  assert.equal(stderr, 'idea2prototype: node v18.16.0 is below the engine floor (>= 18.17) — i2p doctor names this too; commands will still run\n');
+});
+
 test('check returns promptly — no lingering timeout timer', async (t) => {
   const projectDir = await scaffold(t, {});
   const env = { ...process.env };

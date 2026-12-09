@@ -494,11 +494,15 @@ async function runDoctor(projectDir, marker, asJson) {
   process.exitCode = 0;
 }
 
-function checkNode() {
-  const match = /^v?(\d+)\.(\d+)/.exec(process.version);
+function nodeMeetsFloor(version = process.version) {
+  const match = /^v?(\d+)\.(\d+)/.exec(version);
   const major = match ? Number(match[1]) : 0;
   const minor = match ? Number(match[2]) : 0;
-  const ok = major > 18 || (major === 18 && minor >= 17);
+  return major > 18 || (major === 18 && minor >= 17);
+}
+
+function checkNode() {
+  const ok = nodeMeetsFloor();
   return ok
     ? { name: 'node', status: 'pass', detail: `${process.version} (>= 18.17)` }
     : { name: 'node', status: 'warn', detail: `${process.version} is below engine floor (>= 18.17)` };
@@ -2105,6 +2109,7 @@ const rest = process.argv.slice(3);
 // so a value like `--idea=--help` is not treated as a help request.
 const HELP_COMMANDS = new Set(['new', 'add', 'check', 'doctor', 'verify', 'map', 'list']);
 try {
+  if (!nodeMeetsFloor()) FAIL(`idea2prototype: node ${process.version} is below the engine floor (>= 18.17) — i2p doctor names this too; commands will still run`);
   if (HELP_COMMANDS.has(command) && rest.some((arg) => arg === '--help' || arg === '-h')) {
     help();
   } else switch (command) {
