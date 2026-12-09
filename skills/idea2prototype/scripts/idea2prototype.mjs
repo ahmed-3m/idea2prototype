@@ -53,6 +53,21 @@ function engineCheckCommand() {
 // ---------------------------------------------------------------------------
 // new
 // ---------------------------------------------------------------------------
+// Claim a sibling name exclusively. Non-recursive mkdir fails with EEXIST when
+// the name is taken, so two creators cannot share one staging directory.
+async function makeStagingDir(parent) {
+  for (let i = 0; ; i++) {
+    const name = `.i2p-${process.pid}-${Math.random().toString(36).slice(2)}.tmp`;
+    const p = join(parent, name);
+    try {
+      await mkdir(p); // non-recursive: fails EEXIST on a collision
+      return p;
+    } catch (err) {
+      if (err?.code !== 'EEXIST' || i >= 4) throw err;
+    }
+  }
+}
+
 async function cmdNew(rest) {
   const opts = parseFlags(rest, ['template', 'name', 'idea']);
   const dir = opts._[0];
@@ -116,24 +131,41 @@ async function cmdNew(rest) {
     die(`"${target}" exists and is not empty — idea2prototype never overwrites existing files`);
   }
 
-  await cp(templateDir, target, { recursive: true });
   // npm strips every file named `.gitignore` from the tarball, so the templates
   // keep their ignore rules as `.gitignore.tmpl` and the scaffold gets the real
   // dotfile here. Without this, npx/npm-installed scaffolds had none and
   // `git add -A` staged data/users.json and the session-signing secret.
-  const ignoreTemplate = join(target, '.gitignore.tmpl');
-  if (existsSync(ignoreTemplate)) await rename(ignoreTemplate, join(target, '.gitignore'));
-  await replacePlaceholders(target, {
-    '{{name}}': name,
-    '{{slug}}': slug,
-    '{{idea}}': idea,
-    __IDEA2PROTOTYPE_CMD__: engineCheckCommand(),
-  });
+  async function buildScaffold(dest) {
+    await cp(templateDir, dest, { recursive: true });
+    const ignoreTemplate = join(dest, '.gitignore.tmpl');
+    if (existsSync(ignoreTemplate)) await rename(ignoreTemplate, join(dest, '.gitignore'));
+    await replacePlaceholders(dest, {
+      '{{name}}': name,
+      '{{slug}}': slug,
+      '{{idea}}': idea,
+      __IDEA2PROTOTYPE_CMD__: engineCheckCommand(),
+    });
+    const markerPath = join(dest, '.idea2prototype.json');
+    const marker = JSON.parse(await readFile(markerPath, 'utf8'));
+    marker.createdAt = new Date().toISOString();
+    await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n');
+  }
 
-  const markerPath = join(target, '.idea2prototype.json');
-  const marker = JSON.parse(await readFile(markerPath, 'utf8'));
-  marker.createdAt = new Date().toISOString();
-  await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n');
+  if (existsSync(target)) {
+    // rename() onto an existing directory is EPERM on Windows (verified), and
+    // deleting the user's empty directory is forbidden.
+    await buildScaffold(target);
+  } else {
+    let staging = await makeStagingDir(dirname(target));
+    try {
+      await buildScaffold(staging);
+      await rename(staging, target);
+      staging = null;
+    } catch (err) {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+      die(`could not create "${dir}" — the partial scaffold was discarded${err?.code ? ` (${err.code})` : ''}`);
+    }
+  }
 
   SAY(`prototype ready: ${slug} (${template} template, zero dependencies)`);
   SAY(`  spec:   ${join(dir, 'PROTOTYPE.md')}  <- fill Goal + Core flows before coding`);

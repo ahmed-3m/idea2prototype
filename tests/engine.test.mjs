@@ -1012,6 +1012,29 @@ test('new refuses to overwrite a non-empty directory', async (t) => {
   );
 });
 
+// A failed copy used to leave `app` on disk, and the next `new` refused to
+// overwrite it. The scaffold is staged in a hidden sibling and renamed into
+// place; the failure path discards that sibling and the target stays absent.
+test('new discards its staging directory when the copy step fails and leaves the target absent', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.18)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'new-cp-fail-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newfail-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await assert.rejects(
+    run(process.execPath, ['--import', preload, SCRIPT, 'new', 'app', '--template', 'web'], { cwd, timeout: 60_000 }),
+    (err) => {
+      assert.match(err.stderr, /could not create "app" — the partial scaffold was discarded \(EIO\)/);
+      return true;
+    },
+  );
+  assert.equal(existsSync(join(cwd, 'app')), false, 'target must stay absent');
+  const leftovers = (await readdir(cwd)).filter((name) => name.startsWith('.i2p-'));
+  assert.deepEqual(leftovers, []);
+});
+
 // #52/#53/#57: everything `new` validates happens BEFORE any file is written,
 // and unknown flags die on every command instead of being silently ignored.
 test('new rejects reserved Windows device names and over-long names before writing', async (t) => {
