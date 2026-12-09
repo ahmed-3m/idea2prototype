@@ -18,7 +18,7 @@
 // FILE on Node 20.11–20.x and 21.2–23; on older Nodes without --test-timeout
 // (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
 // scales with it on all Nodes).
-import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { constants as fsConstants, existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -156,13 +156,26 @@ async function cmdNew(rest) {
     // deleting the user's empty directory is forbidden.
     await buildScaffold(target);
   } else {
-    let staging = await makeStagingDir(dirname(target));
+    const staging = await makeStagingDir(dirname(target));
+    let claimed = false;
     try {
       await buildScaffold(staging);
+      if (process.platform !== 'win32') {
+        // POSIX rename() silently replaces an empty target directory, so one
+        // that appeared here while we built would be clobbered. Claim the
+        // name first: the mkdir fails with EEXIST the moment anything else
+        // got there, and the rename below can then only replace the empty
+        // placeholder we just made. (Windows needs no claim — its rename
+        // refuses any existing target with EPERM, verified.)
+        await mkdir(target);
+        claimed = true;
+      }
       await rename(staging, target);
-      staging = null;
     } catch (err) {
       await rm(staging, { recursive: true, force: true }).catch(() => {});
+      // rmdir removes only our empty placeholder and refuses anything anyone
+      // else has put a file into — never a user's directory.
+      if (claimed) await rmdir(target).catch(() => {});
       die(`could not create "${dir}" — the partial scaffold was discarded${err?.code ? ` (${err.code})` : ''}`);
     }
   }
@@ -947,7 +960,9 @@ async function checkRouteExports(projectDir, marker) {
     }
     const stripped = stripJsCommentsAndStrings(text);
     // Third alternative: `export { default }` re-exports, including default among neighbor specifiers.
-    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped) || /\bexport\s*\{(?:[^}]*?,\s*)*\s*\bdefault\s*(?:,|\})/.test(stripped);
+    // One flat lazy scan — the trailing-`(?:…,)*` form this replaces partitioned a long
+    // named-only specifier list exponentially (18 specifiers ~3s, 28 hangs the event loop).
+    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped) || /\bexport\s*\{[^{}]*?\bdefault\s*(?:,|\})/.test(stripped);
     if (!hasDefault) missing.push(file);
   }
   if (!missing.length) {
@@ -1086,10 +1101,12 @@ for (const file of names) {
         continue;
       }
       const parts = route.path.split('/').filter(Boolean);
-      // Both servers answer /api/health before the dispatch loop. Leave it
-      // out of seen so a later path is not judged against a route that
-      // never runs.
-      if (parts.join('/') === 'api/health') {
+      // Both servers answer the exact spelling "/api/health" before the
+      // dispatch loop — no other spelling. A variant like "/api/health/"
+      // still reaches routes and can run, so only the exact path is dead;
+      // leave it out of seen so a later path is not judged against a
+      // route that never runs.
+      if (route.path === '/api/health') {
         record([file], 'routes/' + file + ' declares "' + route.path + '" — the server answers that path itself, before routes are consulted');
         continue;
       }

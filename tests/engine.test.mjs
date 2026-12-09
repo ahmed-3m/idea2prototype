@@ -1035,6 +1035,35 @@ test('new discards its staging directory when the copy step fails and leaves the
   assert.deepEqual(leftovers, []);
 });
 
+// REGRESSION (review round on this PR): POSIX rename() silently replaces an
+// empty target directory. A directory created by anything else while the
+// scaffold is being built must survive the publish: `new` claims the target
+// name with a non-recursive mkdir first and aborts on EEXIST, discarding only
+// its own staging. (On Windows the rename itself refuses any existing target
+// with EPERM, so there is nothing to guard — the test is POSIX-only.)
+test('new leaves a target that appears mid-build untouched (POSIX)', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows rename already refuses an existing target (EPERM)');
+    return;
+  }
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.8)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'new-race-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newrace-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await assert.rejects(
+    run(process.execPath, ['--import', preload, SCRIPT, 'new', 'app', '--template', 'web'], { cwd, timeout: 60_000 }),
+    (err) => {
+      assert.match(err.stderr, /could not create "app" — the partial scaffold was discarded \(EEXIST\)/);
+      return true;
+    },
+  );
+  assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'staging must be discarded');
+  assert.equal((await readdir(join(cwd, 'app'))).length, 0, 'the concurrent empty target must be untouched');
+});
+
 // #52/#53/#57: everything `new` validates happens BEFORE any file is written,
 // and unknown flags die on every command instead of being silently ignored.
 test('new rejects reserved Windows device names and over-long names before writing', async (t) => {
@@ -3591,6 +3620,26 @@ test('route contract: declaring /api/health fails syntax because the server answ
   assert.equal(health.body.status, 'ok');
 });
 
+// REGRESSION (review round on this PR): the server's built-in answer is the
+// EXACT spelling "/api/health" — no other. A trailing-slash route still
+// reaches routes and runs, so the lint must not flag it.
+test('route contract: a /api/health/ trailing-slash route is live and passes check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'health.mjs'),
+    "export default { path: '/api/health/', methods: { GET: async () => [200, { who: 'user' }] } };\n",
+  );
+  const report = JSON.parse((await i2p(['check', '--json'], { cwd: projectDir })).stdout);
+  assert.equal(report.status, 'PASS');
+  assert.equal(stepNamed(report, 'syntax').status, 'pass');
+
+  const { probes } = await serveProbes(projectDir, ['/api/health', '/api/health/']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].body.status, 'ok'); // the server answers this one itself
+  assert.deepEqual(got['/api/health/'].body, { who: 'user' }); // the route runs
+});
+
 // REGRESSION: the lint imports project code into the engine's own process, and
 // stdout is the report. A route file that prints while loading used to make
 // `check --json` unparseable — in the very case the lint exists for.
@@ -3690,6 +3739,29 @@ test('route contract: doctor accepts a re-exported default and the server serves
     .checks.find((c) => c.name === 'route-exports');
   assert.equal(renamed.status, 'warn');
   assert.equal(renamed.detail, 'routes/renamed.mjs has no default export');
+});
+
+// REGRESSION (review round on this PR): the re-export regex's third
+// alternative used a nested quantifier that partitioned a long named-only
+// specifier list exponentially — 16 specifiers ~1.6s, 18 ~3s, and 28 hangs the
+// event loop so completely that not even a 2s timer can fire. One flat lazy
+// scan stays linear (200 specifiers: 0ms); doctor must finish well inside
+// the spawn budget.
+test('route contract: doctor stays fast when a route file re-exports many named specifiers', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  const decl = Array.from({ length: 28 }, (_, i) => `n${i} = ${i}`).join(', ');
+  const specifiers = Array.from({ length: 28 }, (_, i) => `n${i}`).join(', ');
+  await writeFile(join(projectDir, 'lib-many.mjs'), `export const ${decl};\n`);
+  await writeFile(
+    join(projectDir, 'routes', 'many.mjs'),
+    `export { ${specifiers} } from '../lib-many.mjs';\n`,
+  );
+  const doc = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir, timeout: 20_000 })).stdout);
+  const check = doc.checks.find((c) => c.name === 'route-exports');
+  assert.ok(check, 'route-exports check missing');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/many.mjs has no default export');
 });
 
 // REGRESSION: the api loader is separate code. Same missing-path case, and
