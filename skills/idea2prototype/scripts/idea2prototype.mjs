@@ -18,7 +18,7 @@
 // FILE on Node 20.11–20.x and 21.2–23; on older Nodes without --test-timeout
 // (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
 // scales with it on all Nodes).
-import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { constants as fsConstants, existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -53,6 +53,21 @@ function engineCheckCommand() {
 // ---------------------------------------------------------------------------
 // new
 // ---------------------------------------------------------------------------
+// Claim a sibling name exclusively. Non-recursive mkdir fails with EEXIST when
+// the name is taken, so two creators cannot share one staging directory.
+async function makeStagingDir(parent) {
+  for (let i = 0; ; i++) {
+    const name = `.i2p-${process.pid}-${Math.random().toString(36).slice(2)}.tmp`;
+    const p = join(parent, name);
+    try {
+      await mkdir(p); // non-recursive: fails EEXIST on a collision
+      return p;
+    } catch (err) {
+      if (err?.code !== 'EEXIST' || i >= 4) throw err;
+    }
+  }
+}
+
 async function cmdNew(rest) {
   const opts = parseFlags(rest, ['template', 'name', 'idea']);
   const dir = opts._[0];
@@ -116,24 +131,54 @@ async function cmdNew(rest) {
     die(`"${target}" exists and is not empty — idea2prototype never overwrites existing files`);
   }
 
-  await cp(templateDir, target, { recursive: true });
   // npm strips every file named `.gitignore` from the tarball, so the templates
   // keep their ignore rules as `.gitignore.tmpl` and the scaffold gets the real
   // dotfile here. Without this, npx/npm-installed scaffolds had none and
   // `git add -A` staged data/users.json and the session-signing secret.
-  const ignoreTemplate = join(target, '.gitignore.tmpl');
-  if (existsSync(ignoreTemplate)) await rename(ignoreTemplate, join(target, '.gitignore'));
-  await replacePlaceholders(target, {
-    '{{name}}': name,
-    '{{slug}}': slug,
-    '{{idea}}': idea,
-    __IDEA2PROTOTYPE_CMD__: engineCheckCommand(),
-  });
+  async function buildScaffold(dest) {
+    await cp(templateDir, dest, { recursive: true });
+    const ignoreTemplate = join(dest, '.gitignore.tmpl');
+    if (existsSync(ignoreTemplate)) await rename(ignoreTemplate, join(dest, '.gitignore'));
+    await replacePlaceholders(dest, {
+      '{{name}}': name,
+      '{{slug}}': slug,
+      '{{idea}}': idea,
+      __IDEA2PROTOTYPE_CMD__: engineCheckCommand(),
+    });
+    const markerPath = join(dest, '.idea2prototype.json');
+    const marker = JSON.parse(await readFile(markerPath, 'utf8'));
+    marker.createdAt = new Date().toISOString();
+    await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n');
+  }
 
-  const markerPath = join(target, '.idea2prototype.json');
-  const marker = JSON.parse(await readFile(markerPath, 'utf8'));
-  marker.createdAt = new Date().toISOString();
-  await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n');
+  if (existsSync(target)) {
+    // rename() onto an existing directory is EPERM on Windows (verified), and
+    // deleting the user's empty directory is forbidden.
+    await buildScaffold(target);
+  } else {
+    const staging = await makeStagingDir(dirname(target));
+    let claimed = false;
+    try {
+      await buildScaffold(staging);
+      if (process.platform !== 'win32') {
+        // POSIX rename() silently replaces an empty target directory, so one
+        // that appeared here while we built would be clobbered. Claim the
+        // name first: the mkdir fails with EEXIST the moment anything else
+        // got there, and the rename below can then only replace the empty
+        // placeholder we just made. (Windows needs no claim — its rename
+        // refuses any existing target with EPERM, verified.)
+        await mkdir(target);
+        claimed = true;
+      }
+      await rename(staging, target);
+    } catch (err) {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+      // rmdir removes only our empty placeholder and refuses anything anyone
+      // else has put a file into — never a user's directory.
+      if (claimed) await rmdir(target).catch(() => {});
+      die(`could not create "${dir}" — the partial scaffold was discarded${err?.code ? ` (${err.code})` : ''}`);
+    }
+  }
 
   SAY(`prototype ready: ${slug} (${template} template, zero dependencies)`);
   SAY(`  spec:   ${join(dir, 'PROTOTYPE.md')}  <- fill Goal + Core flows before coding`);
@@ -494,11 +539,15 @@ async function runDoctor(projectDir, marker, asJson) {
   process.exitCode = 0;
 }
 
-function checkNode() {
-  const match = /^v?(\d+)\.(\d+)/.exec(process.version);
+function nodeMeetsFloor(version = process.version) {
+  const match = /^v?(\d+)\.(\d+)/.exec(version);
   const major = match ? Number(match[1]) : 0;
   const minor = match ? Number(match[2]) : 0;
-  const ok = major > 18 || (major === 18 && minor >= 17);
+  return major > 18 || (major === 18 && minor >= 17);
+}
+
+function checkNode() {
+  const ok = nodeMeetsFloor();
   return ok
     ? { name: 'node', status: 'pass', detail: `${process.version} (>= 18.17)` }
     : { name: 'node', status: 'warn', detail: `${process.version} is below engine floor (>= 18.17)` };
@@ -910,7 +959,10 @@ async function checkRouteExports(projectDir, marker) {
       continue;
     }
     const stripped = stripJsCommentsAndStrings(text);
-    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped);
+    // Third alternative: `export { default }` re-exports, including default among neighbor specifiers.
+    // One flat lazy scan — the trailing-`(?:…,)*` form this replaces partitioned a long
+    // named-only specifier list exponentially (18 specifiers ~3s, 28 hangs the event loop).
+    const hasDefault = /\bexport\s+default\b/.test(stripped) || /\bexport\s*\{[^}]*\bas\s+default\b/.test(stripped) || /\bexport\s*\{[^{}]*?\bdefault\s*(?:,|\})/.test(stripped);
     if (!hasDefault) missing.push(file);
   }
   if (!missing.length) {
@@ -1048,9 +1100,18 @@ for (const file of names) {
         record([file], 'routes/' + file + ': skipped — ' + defect);
         continue;
       }
+      const parts = route.path.split('/').filter(Boolean);
+      // Both servers answer the exact spelling "/api/health" before the
+      // dispatch loop — no other spelling. A variant like "/api/health/"
+      // still reaches routes and can run, so only the exact path is dead;
+      // leave it out of seen so a later path is not judged against a
+      // route that never runs.
+      if (route.path === '/api/health') {
+        record([file], 'routes/' + file + ' declares "' + route.path + '" — the server answers that path itself, before routes are consulted');
+        continue;
+      }
       // matchRoute reads every ":name" segment as one wildcard, so two paths
       // that differ only in a parameter's name answer the same requests.
-      const parts = route.path.split('/').filter(Boolean);
       const key = parts.map((part) => (part.startsWith(':') ? ':' : part)).join('/');
       const prior = seen.get(key);
       if (prior) {
@@ -1069,7 +1130,35 @@ for (const file of names) {
         }
         continue;
       }
-      seen.set(key, { file, path: route.path, parts: parts.join('/') });
+      // First earlier route that matches every request this path would. A
+      // ":" segment matches any one segment. Keep the filtered array:
+      // ''.split('/') is [''], so rebuilding segments from the joined key
+      // would invent a segment on an empty path.
+      let cover = null;
+      for (const candidate of seen.values()) {
+        if (
+          candidate.segments.length === parts.length &&
+          candidate.segments.every((segment, i) => segment === parts[i] || segment.startsWith(':'))
+        ) {
+          cover = candidate;
+          break;
+        }
+      }
+      if (cover) {
+        if (cover.file === file) {
+          record(
+            [file],
+            'routes/' + file + ' declares "' + route.path + '" after "' + cover.path + '" — the later path can never fire',
+          );
+        } else {
+          record(
+            [file, cover.file],
+            'routes/' + file + ' is shadowed by routes/' + cover.file + ': "' + route.path + '" can never fire — "' + cover.path + '" is loaded first and matches every request this path would',
+          );
+        }
+        continue;
+      }
+      seen.set(key, { file, path: route.path, parts: parts.join('/'), segments: parts });
     } catch (err) {
       record([file], 'routes/' + file + ': skipped — ' + String(err?.message ?? err));
     }
@@ -1944,6 +2033,7 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
   process.once('exit', release);
   try {
     ownMeta = await writeLockMeta(lockPath, ownMaxAgeMs);
+    if (!ownMeta) FAIL(`idea2prototype: could not record ${lockPath}.meta — i2p doctor and concurrent runs will treat this run as stale after the default 30 minutes and may take over the lock`);
     return await fn();
   } finally {
     process.off('exit', release);
@@ -2068,6 +2158,7 @@ const rest = process.argv.slice(3);
 // so a value like `--idea=--help` is not treated as a help request.
 const HELP_COMMANDS = new Set(['new', 'add', 'check', 'doctor', 'verify', 'map', 'list']);
 try {
+  if (!nodeMeetsFloor()) FAIL(`idea2prototype: node ${process.version} is below the engine floor (>= 18.17) — i2p doctor names this too; commands will still run`);
   if (HELP_COMMANDS.has(command) && rest.some((arg) => arg === '--help' || arg === '-h')) {
     help();
   } else switch (command) {

@@ -1012,6 +1012,58 @@ test('new refuses to overwrite a non-empty directory', async (t) => {
   );
 });
 
+// A failed copy used to leave `app` on disk, and the next `new` refused to
+// overwrite it. The scaffold is staged in a hidden sibling and renamed into
+// place; the failure path discards that sibling and the target stays absent.
+test('new discards its staging directory when the copy step fails and leaves the target absent', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.18)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'new-cp-fail-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newfail-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await assert.rejects(
+    run(process.execPath, ['--import', preload, SCRIPT, 'new', 'app', '--template', 'web'], { cwd, timeout: 60_000 }),
+    (err) => {
+      assert.match(err.stderr, /could not create "app" — the partial scaffold was discarded \(EIO\)/);
+      return true;
+    },
+  );
+  assert.equal(existsSync(join(cwd, 'app')), false, 'target must stay absent');
+  const leftovers = (await readdir(cwd)).filter((name) => name.startsWith('.i2p-'));
+  assert.deepEqual(leftovers, []);
+});
+
+// REGRESSION (review round on this PR): POSIX rename() silently replaces an
+// empty target directory. A directory created by anything else while the
+// scaffold is being built must survive the publish: `new` claims the target
+// name with a non-recursive mkdir first and aborts on EEXIST, discarding only
+// its own staging. (On Windows the rename itself refuses any existing target
+// with EPERM, so there is nothing to guard — the test is POSIX-only.)
+test('new leaves a target that appears mid-build untouched (POSIX)', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows rename already refuses an existing target (EPERM)');
+    return;
+  }
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.8)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'new-race-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newrace-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await assert.rejects(
+    run(process.execPath, ['--import', preload, SCRIPT, 'new', 'app', '--template', 'web'], { cwd, timeout: 60_000 }),
+    (err) => {
+      assert.match(err.stderr, /could not create "app" — the partial scaffold was discarded \(EEXIST\)/);
+      return true;
+    },
+  );
+  assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'staging must be discarded');
+  assert.equal((await readdir(join(cwd, 'app'))).length, 0, 'the concurrent empty target must be untouched');
+});
+
 // #52/#53/#57: everything `new` validates happens BEFORE any file is written,
 // and unknown flags die on every command instead of being silently ignored.
 test('new rejects reserved Windows device names and over-long names before writing', async (t) => {
@@ -1273,6 +1325,21 @@ test('list --json emits machine-readable templates and features', async () => {
   for (const feat of parsed.features) {
     assert.match(featuresLine, new RegExp(`\\b${feat}\\b`));
   }
+});
+
+// Below the engine floor the commands used to run silently. Warn once on
+// stderr and still run; check --json stdout stays pure JSON.
+test('a Node below 18.17 warns once on stderr and the command still runs', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.8)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'fake-node-version-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const { stdout, stderr } = await run(process.execPath, ['--import', preload, SCRIPT, 'list', '--json'], { cwd, timeout: 30_000 });
+  assert.equal(JSON.parse(stdout).ok, true);
+  assert.equal(stderr, 'idea2prototype: node v18.16.0 is below the engine floor (>= 18.17) — i2p doctor names this too; commands will still run\n');
 });
 
 test('check returns promptly — no lingering timeout timer', async (t) => {
@@ -2161,6 +2228,32 @@ test('lock meta sidecar replaces a stale regular file and tolerates a non-file o
   await mkdir(metaPath);
   const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
   assert.doesNotMatch(stderr, /waiting for another run/);
+  assert.equal((await lstat(metaPath)).isDirectory(), true, 'non-file .meta obstacle must not be removed');
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+});
+
+// Review of H3: writeLockMeta returning false at acquire used to be silent, so
+// a live holder with an unrecordable `.meta` was treated as stale after the
+// default 30 minutes and could be taken over. The sidecar stays best-effort;
+// the holder warns once and still runs.
+test('a directory at the lock meta path warns once and the run still proceeds', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
+  t.after(() => rm(lockPath, { force: true }));
+  t.after(() => rm(metaPath, { recursive: true, force: true }));
+  await mkdir(metaPath);
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.doesNotMatch(stderr, /waiting for another run/);
+  assert.equal((stderr.match(/could not record/g) || []).length, 1);
   assert.equal((await lstat(metaPath)).isDirectory(), true, 'non-file .meta obstacle must not be removed');
   const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
   assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
@@ -3431,6 +3524,122 @@ test('route contract: paths that differ only in a parameter name are one route t
   assert.deepEqual(byPath(probes)['/api/users/42'].body, { who: 'id' });
 });
 
+// REGRESSION: routes load in sorted name order and the first path match wins
+// for every method. "/api/users/:id" therefore answers "/api/users/me". An
+// earlier static segment does not cover a later parameter, so that file stays
+// out of the notes.
+test('route contract: a static path declared after a covering parameter can never fire', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'a-users.mjs'),
+    "export default { path: '/api/users/:id', methods: { GET: async () => [200, { who: 'id' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'b-me.mjs'),
+    "export default { path: '/api/users/me', methods: { GET: async () => [200, { who: 'me' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'm-static.mjs'),
+    "export default { path: '/api/posts/me', methods: { GET: async () => [200, { who: 'static' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'z-live.mjs'),
+    "export default { path: '/api/posts/:id', methods: { GET: async () => [200, { who: 'post' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/b-me.mjs, routes/a-users.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/b-me.mjs is shadowed by routes/a-users.mjs: "/api/users/me" can never fire — "/api/users/:id" is loaded first and matches every request this path would',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/users/me', '/api/posts/me', '/api/posts/99']);
+  const got = byPath(probes);
+  assert.deepEqual(got['/api/users/me'].body, { who: 'id' });
+  assert.deepEqual(got['/api/posts/me'].body, { who: 'static' });
+  assert.deepEqual(got['/api/posts/99'].body, { who: 'post' });
+});
+
+// REGRESSION: one file's default array is consulted in order. The later
+// static path is dead; a sibling path the earlier route does not cover still
+// serves.
+test('route contract: a later path in the same file is shadowed by an earlier covering route', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'both.mjs'),
+    [
+      'export default [',
+      "  { path: '/api/users/:id', methods: { GET: async () => [200, { who: 'id' }] } },",
+      "  { path: '/api/users/me', methods: { GET: async () => [200, { who: 'me' }] } },",
+      "  { path: '/api/posts/:id', methods: { GET: async () => [200, { who: 'post' }] } },",
+      '];',
+      '',
+    ].join('\n'),
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/both.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/both.mjs declares "/api/users/me" after "/api/users/:id" — the later path can never fire',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/users/me', '/api/posts/99']);
+  const got = byPath(probes);
+  assert.deepEqual(got['/api/users/me'].body, { who: 'id' });
+  assert.deepEqual(got['/api/posts/99'].body, { who: 'post' });
+});
+
+// REGRESSION: both servers answer /api/health before routes are consulted.
+// A declared route with that path never sees a normal request. The note does
+// not say the path can never fire — "/api/health/" still reaches a route.
+test('route contract: declaring /api/health fails syntax because the server answers that path first', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'health.mjs'),
+    "export default { path: '/api/health', methods: { GET: async () => [200, { who: 'user' }] } };\n",
+  );
+  const report = await checkJson(projectDir);
+  assert.equal(report.status, 'FAIL');
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  assert.equal(syntax.detail, 'route contract: routes/health.mjs');
+  assert.deepEqual(syntax.notes, [
+    'routes/health.mjs declares "/api/health" — the server answers that path itself, before routes are consulted',
+  ]);
+
+  const { probes } = await serveProbes(projectDir, ['/api/health']);
+  const health = byPath(probes)['/api/health'];
+  assert.equal(health.status, 200);
+  assert.equal(health.body.status, 'ok');
+});
+
+// REGRESSION (review round on this PR): the server's built-in answer is the
+// EXACT spelling "/api/health" — no other. A trailing-slash route still
+// reaches routes and runs, so the lint must not flag it.
+test('route contract: a /api/health/ trailing-slash route is live and passes check', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(
+    join(projectDir, 'routes', 'health.mjs'),
+    "export default { path: '/api/health/', methods: { GET: async () => [200, { who: 'user' }] } };\n",
+  );
+  const report = JSON.parse((await i2p(['check', '--json'], { cwd: projectDir })).stdout);
+  assert.equal(report.status, 'PASS');
+  assert.equal(stepNamed(report, 'syntax').status, 'pass');
+
+  const { probes } = await serveProbes(projectDir, ['/api/health', '/api/health/']);
+  const got = byPath(probes);
+  assert.equal(got['/api/health'].body.status, 'ok'); // the server answers this one itself
+  assert.deepEqual(got['/api/health/'].body, { who: 'user' }); // the route runs
+});
+
 // REGRESSION: the lint imports project code into the engine's own process, and
 // stdout is the report. A route file that prints while loading used to make
 // `check --json` unparseable — in the very case the lint exists for.
@@ -3490,6 +3699,69 @@ test('route contract: doctor warns when a route file has no default export', { t
   const bareCheck = bareDoc.checks.find((c) => c.name === 'route-exports');
   assert.equal(bareCheck.status, 'pass');
   assert.equal(bareCheck.detail, 'no route files');
+});
+
+// REGRESSION: `export { default } from '../lib/real.mjs'` is a real default at
+// runtime, but route-exports only recognized `export default` and
+// `export { x as default }`, so doctor warned "no default export". A comment,
+// a string, and `export { default as foo }` still have no default export.
+test('route contract: doctor accepts a re-exported default and the server serves it', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await mkdir(join(projectDir, 'lib'));
+  await writeFile(
+    join(projectDir, 'lib', 'real.mjs'),
+    "export default { path: '/api/passed', methods: { GET: async () => [200, { who: 'passed' }] } };\n",
+  );
+  await writeFile(
+    join(projectDir, 'routes', 'passthrough.mjs'),
+    "export { default } from '../lib/real.mjs';\n",
+  );
+  const doc = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout);
+  const check = doc.checks.find((c) => c.name === 'route-exports');
+  assert.ok(check, 'route-exports check missing');
+  assert.equal(check.status, 'pass', JSON.stringify(check));
+  assert.equal(check.detail, 'every route file has a default export');
+
+  const { probes } = await serveProbes(projectDir, ['/api/passed']);
+  assert.deepEqual(byPath(probes)['/api/passed'].body, { who: 'passed' });
+
+  await writeFile(
+    join(projectDir, 'routes', 'renamed.mjs'),
+    [
+      "// export { default } from '../lib/real.mjs'",
+      "export const example = 'export { default } from \"../lib/real.mjs\"';",
+      "export { default as foo } from '../lib/real.mjs';",
+      '',
+    ].join('\n'),
+  );
+  const renamed = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir })).stdout)
+    .checks.find((c) => c.name === 'route-exports');
+  assert.equal(renamed.status, 'warn');
+  assert.equal(renamed.detail, 'routes/renamed.mjs has no default export');
+});
+
+// REGRESSION (review round on this PR): the re-export regex's third
+// alternative used a nested quantifier that partitioned a long named-only
+// specifier list exponentially — 16 specifiers ~1.6s, 18 ~3s, and 28 hangs the
+// event loop so completely that not even a 2s timer can fire. One flat lazy
+// scan stays linear (200 specifiers: 0ms); doctor must finish well inside
+// the spawn budget.
+test('route contract: doctor stays fast when a route file re-exports many named specifiers', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  const decl = Array.from({ length: 28 }, (_, i) => `n${i} = ${i}`).join(', ');
+  const specifiers = Array.from({ length: 28 }, (_, i) => `n${i}`).join(', ');
+  await writeFile(join(projectDir, 'lib-many.mjs'), `export const ${decl};\n`);
+  await writeFile(
+    join(projectDir, 'routes', 'many.mjs'),
+    `export { ${specifiers} } from '../lib-many.mjs';\n`,
+  );
+  const doc = JSON.parse((await i2p(['doctor', '--json'], { cwd: projectDir, timeout: 20_000 })).stdout);
+  const check = doc.checks.find((c) => c.name === 'route-exports');
+  assert.ok(check, 'route-exports check missing');
+  assert.equal(check.status, 'warn');
+  assert.equal(check.detail, 'routes/many.mjs has no default export');
 });
 
 // REGRESSION: the api loader is separate code. Same missing-path case, and
