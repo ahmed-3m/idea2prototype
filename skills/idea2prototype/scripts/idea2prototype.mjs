@@ -1980,6 +1980,7 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
   process.once('exit', release);
   try {
     ownMeta = await writeLockMeta(lockPath, ownMaxAgeMs);
+    if (!ownMeta) FAIL(`idea2prototype: could not record ${lockPath}.meta — i2p doctor and concurrent runs will treat this run as stale after the default 30 minutes and may take over the lock`);
     return await fn();
   } finally {
     process.off('exit', release);

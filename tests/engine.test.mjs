@@ -2166,6 +2166,32 @@ test('lock meta sidecar replaces a stale regular file and tolerates a non-file o
   assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
 });
 
+// Review of H3: writeLockMeta returning false at acquire used to be silent, so
+// a live holder with an unrecordable `.meta` was treated as stale after the
+// default 30 minutes and could be taken over. The sidecar stays best-effort;
+// the holder warns once and still runs.
+test('a directory at the lock meta path warns once and the run still proceeds', { timeout: 60_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  const real = realpathSync.native(projectDir);
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const metaPath = `${lockPath}.meta`;
+  t.after(() => rm(lockPath, { force: true }));
+  t.after(() => rm(metaPath, { recursive: true, force: true }));
+  await mkdir(metaPath);
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.I2P_TEST_TIMEOUT_MS;
+  delete cleanEnv.NODE_TEST_CONTEXT;
+
+  const { stderr } = await i2p(['add', 'cors'], { cwd: projectDir, env: cleanEnv, timeout: 20_000 });
+  assert.doesNotMatch(stderr, /waiting for another run/);
+  assert.equal((stderr.match(/could not record/g) || []).length, 1);
+  assert.equal((await lstat(metaPath)).isDirectory(), true, 'non-file .meta obstacle must not be removed');
+  const marker = JSON.parse(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'));
+  assert.deepEqual(marker.features.map((f) => f.name), ['cors']);
+});
+
 test('lock meta sidecar never follows a pre-planted symlink on write, read, or release', { timeout: 60_000 }, async (t) => {
   const projectDir = await scaffold(t, {});
   const victimDir = await mkdtemp(join(tmpdir(), 'i2p-meta-sym-'));
