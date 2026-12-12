@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, cp, symlink, utimes, chmod, stat, lstat } from 'node:fs/promises';
-import { realpathSync, existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const run = promisify(execFile);
@@ -1062,6 +1062,297 @@ test('new leaves a target that appears mid-build untouched (POSIX)', async (t) =
   );
   assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'staging must be discarded');
   assert.equal((await readdir(join(cwd, 'app'))).length, 0, 'the concurrent empty target must be untouched');
+});
+
+// Loop J: two concurrent `new` launches into the same target directory both
+// passed the empty check and interleaved their copies (a double-launch mostly
+// produced one clean scaffold and one loud loser, but the loser's failure
+// point was timing-dependent). `new` now takes the same per-path lock as the
+// project commands, keyed on the resolved target.
+//
+// The engine keys that lock on resolve(process.cwd(), dir), and the OS
+// reports process.cwd() in PHYSICAL form — on macOS the temp dir is a
+// /var -> /private/var symlink, so hashing the logical tmpdir() spelling
+// (macOS CI caught this) plants a lock the child never sees. Replicate the
+// child's key: realpath the target when it exists, else canonicalize the
+// deepest existing ancestor and rejoin the name (the engine's own
+// fallback), folding case on volumes that fold it (the engine probes the
+// target's volume; so does this helper).
+let caseFoldedVolume;
+const caseFoldedHere = (dir) => {
+  if (caseFoldedVolume !== undefined) return caseFoldedVolume;
+  const name = `i2p-case-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const lower = join(dir, name);
+  const upper = join(dir, name.toUpperCase());
+  caseFoldedVolume = false;
+  try {
+    writeFileSync(lower, 'x', { flag: 'wx' });
+    writeFileSync(upper, 'x', { flag: 'wx' });
+  } catch (err) {
+    caseFoldedVolume = err?.code === 'EEXIST';
+  } finally {
+    try { unlinkSync(lower); } catch {}
+    try { unlinkSync(upper); } catch {}
+  }
+  return caseFoldedVolume;
+};
+const newLockPath = (target) => {
+  let real;
+  try {
+    real = realpathSync.native(target);
+  } catch {
+    const tail = [];
+    let head = target;
+    for (;;) {
+      const parent = dirname(head);
+      if (parent === head) break;
+      tail.unshift(basename(head));
+      try {
+        head = realpathSync.native(parent);
+        real = tail.length ? join(head, ...tail) : head;
+        break;
+      } catch {
+        head = parent;
+      }
+    }
+    if (process.platform !== 'win32' && caseFoldedHere(head)) real = real.toLowerCase();
+  }
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  return join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+};
+
+test('new waits for a live lock holder on the same target and takes over a dead one', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const lockPath = newLockPath(resolve(cwd, 'app'));
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, '2147483646'); // no such process: taken over at once
+  await i2p(['new', 'app', '--template', 'web'], { cwd, timeout: 60_000 });
+  assert.equal(existsSync(join(cwd, 'app', '.idea2prototype.json')), true, 'the scaffold must be built after the takeover');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released when the build is done');
+
+  // alive holder (this test process): a second `new`, into a fresh target, must wait
+  const lockPath2 = newLockPath(resolve(cwd, 'app2'));
+  t.after(() => rm(lockPath2, { force: true }));
+  await writeFile(lockPath2, String(process.pid));
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'app2', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'new did not wait for the live holder');
+  assert.equal(child.exitCode, null, 'new must wait, not build alongside the holder');
+  await rm(lockPath2); // the holder lets go
+  assert.equal(await exited, 0, stderr);
+  assert.equal(existsSync(join(cwd, 'app2', '.idea2prototype.json')), true, 'the scaffold must be built after the wait');
+  assert.equal(existsSync(lockPath2), false, 'the lock must be released when the build is done');
+});
+
+// Loop J, the honest loser: the holder fills the target while our `new`
+// waits. The waiter re-checks under the lock and refuses ("exists and is not
+// empty"), never touching a file that appeared after its own fast-path check
+// passed. An empty target exists, so the in-place build branch is the one
+// being refused.
+test('a second new into a target filled while it waited for the lock refuses it untouched', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock2-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const target = resolve(cwd, 'app');
+  await mkdir(target); // empty target: the build would run in place
+  const lockPath = newLockPath(target);
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, String(process.pid)); // alive: this test process
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'app', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'new did not wait for the live holder');
+  await writeFile(join(target, 'user-file.txt'), 'hands off'); // the user fills the empty target meanwhile
+  await rm(lockPath); // the holder lets go
+  assert.equal(await exited, 1, stderr);
+  assert.match(stderr, /exists and is not empty — idea2prototype never overwrites existing files/, 'the waiter must refuse honestly');
+  assert.deepEqual(await readdir(target), ['user-file.txt'], 'the file that appeared while it waited must be the only one there');
+  assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'no staging directory may be left');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released by the refusing run');
+});
+
+// Loop J, the dying holder: a `new` that fails mid-copy (H4's EIO injection)
+// discards its staging and dies — the exit hook must still release the
+// target lock. The planted stale lock makes this honest: it is taken over
+// first, so a pre-lock engine leaves it behind and fails this test.
+test('a new that dies discarding its staging directory releases its target lock', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.19)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'new-cp-fail-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock3-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const target = resolve(cwd, 'app');
+  const lockPath = newLockPath(target);
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, '2147483646'); // stale: taken over before the build
+  await assert.rejects(
+    run(process.execPath, ['--import', preload, SCRIPT, 'new', 'app', '--template', 'web'], { cwd, timeout: 60_000 }),
+    (err) => {
+      assert.match(err.stderr, /could not create "app" — the partial scaffold was discarded \(EIO\)/);
+      return true;
+    },
+  );
+  assert.equal(existsSync(target), false, 'target must stay absent');
+  assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'staging must be discarded');
+  assert.equal(existsSync(lockPath), false, 'the dying run must release the lock it took over');
+});
+
+// Loop J, review round: with the temp dir pointed AT the target, the
+// acquired lock file lands inside the directory being built — the
+// under-lock re-check must not count this run's own lock as user contents
+// and refuse the honest build. (The re-check introduced the regression; the
+// pre-lock fast-path check never sees the lock, which is created after it.)
+test('new builds into an empty target that is also the temp dir, not counting its own lock as contents', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock4-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const target = join(cwd, 'app');
+  await mkdir(target); // empty target that is also the child's temp dir
+  // Point the temp dir at the target through an ALIAS spelling (a symlink on
+  // POSIX, a junction on Windows): the OS hands different spellings of one
+  // path to different processes (/var -> /private/var on macOS, 8.3 short
+  // names on Windows runners), and the run must still recognize its own
+  // lock file inside the target — by identity, not by spelling. (macOS CI
+  // caught the string compare; the alias makes every platform exercise it.)
+  const alias = join(cwd, 'app-tmp-alias');
+  let tmp = target;
+  try {
+    await symlink(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    tmp = alias;
+  } catch {
+    // no symlink privilege: the direct spelling still covers the scenario
+  }
+  const env = process.platform === 'win32'
+    ? { ...process.env, TMP: tmp, TEMP: tmp }
+    : { ...process.env, TMPDIR: tmp };
+  await i2p(['new', 'app', '--template', 'web'], { cwd, env, timeout: 60_000 });
+  assert.equal(existsSync(join(target, '.idea2prototype.json')), true, 'the scaffold must be built');
+  const leftovers = (await readdir(target)).filter((name) => name.startsWith('idea2prototype-') && name.endsWith('.lock'));
+  assert.deepEqual(leftovers, [], 'the lock must not be left inside the scaffold');
+});
+
+// Loop J, review round 3: a file that merely POINTS at the run's lock is
+// user contents, not the lock. A symlink planted in the target while this
+// run waited realpaths to the lock's identity, so exempting by identity
+// would let the build replace the user's link; the exemption matches the
+// lock's directory entry — same name, same canonical parent, not a link.
+test('new refuses a target containing a symlink to the lock instead of treating it as the lock', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock6-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const target = resolve(cwd, 'app');
+  await mkdir(target); // empty target: the build would run in place
+  const lockPath = newLockPath(target);
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, String(process.pid)); // alive: this test process
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'app', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'new did not wait for the live holder');
+  const linkPath = join(target, 'user-link');
+  try {
+    await symlink(lockPath, linkPath); // a user's link AT the lock file
+  } catch {
+    // The hooks rm the scratch dir, which the child still holds as its cwd —
+    // kill it and WAIT, or the cleanup EBUSYs on Windows and the rm stalls.
+    child.kill();
+    await exited;
+    t.skip('creating a file symlink needs privileges here');
+    return;
+  }
+  await rm(lockPath); // the holder lets go
+  assert.equal(await exited, 1, stderr);
+  assert.match(stderr, /exists and is not empty — idea2prototype never overwrites existing files/, 'the link must count as user contents');
+  assert.equal((await lstat(linkPath)).isSymbolicLink(), true, 'the user\'s link must survive untouched');
+  assert.deepEqual(await readdir(target), ['user-link'], 'nothing may be built into the target');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released by the refusing run');
+});
+
+// Loop J, review round 2: the CI lanes caught the alias hole in the key — a
+// `new` target that does not exist yet keyed the lock on the caller's
+// SPELLING, and the OS hands different spellings to different processes
+// (macOS: /var vs /private/var; Windows: 8.3 short names in the temp dir).
+// Two launches spelling the same target differently keyed two locks and
+// both ran. The key is now canonical — deepest existing ancestor resolved,
+// absent remainder rejoined — so the spelling cannot split the lock.
+// (POSIX-only probe: it needs a symlink; on Windows the CI lanes pin the
+// short-name alias through the absent-target tests above.)
+test('two news that spell the same not-yet-existing target differently still share one lock', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows symlinks need privileges; the CI lanes pin the Windows alias (8.3 short names) directly');
+    return;
+  }
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock5-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await mkdir(join(cwd, 'real'));
+  await symlink('real', join(cwd, 'alias')); // a second spelling of the same directory
+  const lockPath = newLockPath(join(cwd, 'real', 'app')); // the canonical spelling's key
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, String(process.pid)); // alive: this test process
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'alias/app', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'the aliased spelling must hit the same lock');
+  assert.equal(child.exitCode, null, 'new must wait, not build alongside the holder');
+  await rm(lockPath); // the holder lets go
+  assert.equal(await exited, 0, stderr);
+  assert.equal(existsSync(join(cwd, 'real', 'app', '.idea2prototype.json')), true, 'the scaffold must be built through the alias after the wait');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released when the build is done');
+});
+
+// Loop J, review round 3: on a case-insensitive volume (macOS's default),
+// 'App' and 'app' name the SAME absent directory — the spellings must share
+// one lock key, or two launches key two locks and both run (the second takes
+// the in-place branch when the first's placeholder appears, and the builds
+// overlap). The engine probes the target's volume and folds the key; on a
+// case-sensitive volume the spellings genuinely name different targets and
+// the test skips. Windows folds by platform, so its lane pins that branch
+// on every run.
+test('new shares one lock across case spellings of an absent target on case-folded volumes', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock7-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  if (process.platform !== 'win32' && !caseFoldedHere(cwd)) {
+    t.skip('case-sensitive volume: different spellings name different targets');
+    return;
+  }
+  const lockPath = newLockPath(resolve(cwd, 'app')); // the folded key both spellings share
+  t.after(() => rm(lockPath, { force: true }));
+  await writeFile(lockPath, String(process.pid)); // alive: this test process
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'App', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'the other-case spelling must hit the same lock');
+  assert.equal(child.exitCode, null, 'new must wait, not build alongside the holder');
+  await rm(lockPath); // the holder lets go
+  assert.equal(await exited, 0, stderr);
+  assert.equal(existsSync(join(cwd, 'App', '.idea2prototype.json')), true, 'the scaffold must be built under the child\'s spelling');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released when the build is done');
 });
 
 // #52/#53/#57: everything `new` validates happens BEFORE any file is written,

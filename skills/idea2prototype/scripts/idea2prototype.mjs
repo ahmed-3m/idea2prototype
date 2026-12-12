@@ -19,7 +19,7 @@
 // (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
 // scales with it on all Nodes).
 import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
-import { constants as fsConstants, existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { constants as fsConstants, existsSync, lstatSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -151,34 +151,63 @@ async function cmdNew(rest) {
     await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n');
   }
 
-  if (existsSync(target)) {
-    // rename() onto an existing directory is EPERM on Windows (verified), and
-    // deleting the user's empty directory is forbidden.
-    await buildScaffold(target);
-  } else {
-    const staging = await makeStagingDir(dirname(target));
-    let claimed = false;
-    try {
-      await buildScaffold(staging);
-      if (process.platform !== 'win32') {
-        // POSIX rename() silently replaces an empty target directory, so one
-        // that appeared here while we built would be clobbered. Claim the
-        // name first: the mkdir fails with EEXIST the moment anything else
-        // got there, and the rename below can then only replace the empty
-        // placeholder we just made. (Windows needs no claim — its rename
-        // refuses any existing target with EPERM, verified.)
-        await mkdir(target);
-        claimed = true;
+  // Two concurrent `new`s into the same target both used to pass the check
+  // above and interleave their copies; the build now takes the same per-path
+  // lock as the project commands, keyed on the resolved target — only
+  // same-target launches serialize, a live holder is waited for and a
+  // crashed one taken over. A waiter re-checks under the lock and refuses
+  // honestly if the winner filled the target while it waited. No `.meta`
+  // sidecar: `new` holds the lock for seconds and uses the default stale
+  // age a waiter already assumes when the sidecar is absent.
+  await withProjectLock(target, lockWaitMs(), async (lockPath) => {
+    if (existsSync(target)) {
+      // The acquired lock is not user contents: with the temp dir pointed
+      // at the target, the lock file lands inside the directory this run is
+      // about to build. Exempt exactly that one directory entry — same
+      // name, same canonical parent, a real file — never a path that merely
+      // POINTS at the lock: a symlink planted while this run waited also
+      // realpaths to the lock's identity, and exempting it would let the
+      // build replace the user's link.
+      let lockReal = null;
+      try { lockReal = realpathSync.native(lockPath); } catch {}
+      let realTarget = null;
+      try { realTarget = realpathSync.native(target); } catch {}
+      const ownLockEntry = (name) => {
+        if (!lockReal || !realTarget || name !== basename(lockReal)) return false;
+        if (realTarget !== dirname(lockReal)) return false;
+        try { return !lstatSync(join(target, name)).isSymbolicLink(); } catch { return false; }
+      };
+      if (readdirSyncSafe(target).some((name) => !ownLockEntry(name))) {
+        die(`"${target}" exists and is not empty — idea2prototype never overwrites existing files`);
       }
-      await rename(staging, target);
-    } catch (err) {
-      await rm(staging, { recursive: true, force: true }).catch(() => {});
-      // rmdir removes only our empty placeholder and refuses anything anyone
-      // else has put a file into — never a user's directory.
-      if (claimed) await rmdir(target).catch(() => {});
-      die(`could not create "${dir}" — the partial scaffold was discarded${err?.code ? ` (${err.code})` : ''}`);
+      // rename() onto an existing directory is EPERM on Windows (verified), and
+      // deleting the user's empty directory is forbidden.
+      await buildScaffold(target);
+    } else {
+      const staging = await makeStagingDir(dirname(target));
+      let claimed = false;
+      try {
+        await buildScaffold(staging);
+        if (process.platform !== 'win32') {
+          // POSIX rename() silently replaces an empty target directory, so one
+          // that appeared here while we built would be clobbered. Claim the
+          // name first: the mkdir fails with EEXIST the moment anything else
+          // got there, and the rename below can then only replace the empty
+          // placeholder we just made. (Windows needs no claim — its rename
+          // refuses any existing target with EPERM, verified.)
+          await mkdir(target);
+          claimed = true;
+        }
+        await rename(staging, target);
+      } catch (err) {
+        await rm(staging, { recursive: true, force: true }).catch(() => {});
+        // rmdir removes only our empty placeholder and refuses anything anyone
+        // else has put a file into — never a user's directory.
+        if (claimed) await rmdir(target).catch(() => {});
+        die(`could not create "${dir}" — the partial scaffold was discarded${err?.code ? ` (${err.code})` : ''}`);
+      }
     }
-  }
+  }, { what: `directory "${dir}"`, lockLabel: 'the new lock', meta: false });
 
   SAY(`prototype ready: ${slug} (${template} template, zero dependencies)`);
   SAY(`  spec:   ${join(dir, 'PROTOTYPE.md')}  <- fill Goal + Core flows before coding`);
@@ -613,9 +642,60 @@ function projectLockPath(projectDir) {
   let real = projectDir;
   try {
     real = realpathSync.native(projectDir);
-  } catch {}
+  } catch {
+    // A `new` target that does not exist yet: resolve the deepest EXISTING
+    // ancestor and rejoin the absent remainder, so the caller's spelling
+    // cannot split the lock — the OS hands different spellings of one path
+    // to different processes (macOS: /var vs /private/var in process.cwd();
+    // Windows: 8.3 short names in the temp dir), and two launches that
+    // spelled the same target differently keyed two locks and both ran.
+    const tail = [];
+    let head = projectDir;
+    for (;;) {
+      const parent = dirname(head);
+      if (parent === head) break; // ran out of ancestors: keep the resolved spelling
+      tail.unshift(basename(head));
+      try {
+        head = realpathSync.native(parent);
+        real = tail.length ? join(head, ...tail) : head;
+        break;
+      } catch {
+        head = parent;
+      }
+    }
+    if (process.platform !== 'win32' && volumeCaseInsensitive(head)) {
+      // Case-insensitive volumes (macOS's default) fold 'App' and 'app'
+      // into one directory, so equivalent spellings of an absent target
+      // must share one key; a case-sensitive volume keeps every spelling.
+      real = real.toLowerCase();
+    }
+  }
   const key = process.platform === 'win32' ? real.toLowerCase() : real;
   return join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+}
+
+// Probed once per run on the TARGET'S OWN volume — the temp dir where the
+// lock lives can be a different volume with different rules — by trying to
+// create two file names that differ only in case; EEXIST means the volume
+// folded them. A probe that cannot run (an unwritable ancestor) leaves the
+// case-sensitive behavior.
+let caseInsensitiveVolume;
+function volumeCaseInsensitive(dir) {
+  if (caseInsensitiveVolume !== undefined) return caseInsensitiveVolume;
+  const name = `i2p-case-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const lower = join(dir, name);
+  const upper = join(dir, name.toUpperCase());
+  caseInsensitiveVolume = false;
+  try {
+    writeFileSync(lower, 'x', { flag: 'wx' });
+    writeFileSync(upper, 'x', { flag: 'wx' });
+  } catch (err) {
+    caseInsensitiveVolume = err?.code === 'EEXIST';
+  } finally {
+    try { unlinkSync(lower); } catch {}
+    try { unlinkSync(upper); } catch {}
+  }
+  return caseInsensitiveVolume;
 }
 
 async function checkLock(projectDir) {
@@ -1932,7 +2012,7 @@ async function loadMarker(projectDir = process.cwd()) {
 // `required`: commands that read-modify-write the project (add) refuse to run
 // unlocked; read-only verdicts (check/verify) warn and run anyway, so a
 // sandbox with an unwritable temp dir still gets a verdict.
-async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}) {
+async function withProjectLock(projectDir, waitMs, fn, { required = false, what = 'this project', lockLabel = 'the project lock', meta = true } = {}) {
   const lockPath = projectLockPath(projectDir);
   const deadline = Date.now() + waitMs;
   const ownMaxAgeMs = lockMaxAgeMs();
@@ -1951,10 +2031,10 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
         continue;
       }
       if (err?.code !== 'EEXIST') {
-        const why = `cannot create the project lock ${lockPath} (${err?.code ?? err})`;
+        const why = `cannot create ${lockLabel} ${lockPath} (${err?.code ?? err})`;
         if (required) die(`${why} — refusing to modify the project unlocked`);
         FAIL(`idea2prototype: ${why} — running without it`);
-        return fn();
+        return fn(lockPath);
       }
     }
     // A lock that vanished between our create and these reads was released:
@@ -2010,10 +2090,10 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
       continue;
     }
     if (Date.now() > deadline) {
-      die(`another idea2prototype run (pid ${holder || '?'}) is still working on this project — wait for it, or delete ${lockPath} if no such process exists`);
+      die(`another idea2prototype run (pid ${holder || '?'}) is still working on ${what} — wait for it, or delete ${lockPath} if no such process exists`);
     }
     if (!announced) {
-      FAIL(`idea2prototype: waiting for another run (pid ${holder || '?'}) on this project to finish…`);
+      FAIL(`idea2prototype: waiting for another run (pid ${holder || '?'}) on ${what} to finish…`);
       announced = true;
     }
     await new Promise((r) => setTimeout(r, 100));
@@ -2032,9 +2112,11 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false } = {}
   };
   process.once('exit', release);
   try {
-    ownMeta = await writeLockMeta(lockPath, ownMaxAgeMs);
-    if (!ownMeta) FAIL(`idea2prototype: could not record ${lockPath}.meta — i2p doctor and concurrent runs will treat this run as stale after the default 30 minutes and may take over the lock`);
-    return await fn();
+    if (meta) {
+      ownMeta = await writeLockMeta(lockPath, ownMaxAgeMs);
+      if (!ownMeta) FAIL(`idea2prototype: could not record ${lockPath}.meta — i2p doctor and concurrent runs will treat this run as stale after the default 30 minutes and may take over the lock`);
+    }
+    return await fn(lockPath);
   } finally {
     process.off('exit', release);
     release();
