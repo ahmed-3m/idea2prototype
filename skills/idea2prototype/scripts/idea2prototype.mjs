@@ -159,8 +159,11 @@ async function cmdNew(rest) {
   // honestly if the winner filled the target while it waited. No `.meta`
   // sidecar: `new` holds the lock for seconds and uses the default stale
   // age a waiter already assumes when the sidecar is absent.
-  await withProjectLock(target, lockWaitMs(), async () => {
-    if (existsSync(target) && readdirSyncSafe(target).length > 0) {
+  await withProjectLock(target, lockWaitMs(), async (lockPath) => {
+    // The acquired lock is not user contents: with the temp dir pointed at
+    // the target, the lock file lands inside the directory this run is
+    // about to build — count every entry except that one file.
+    if (existsSync(target) && readdirSyncSafe(target).some((name) => join(target, name) !== lockPath)) {
       die(`"${target}" exists and is not empty — idea2prototype never overwrites existing files`);
     }
     if (existsSync(target)) {
@@ -626,7 +629,28 @@ function projectLockPath(projectDir) {
   let real = projectDir;
   try {
     real = realpathSync.native(projectDir);
-  } catch {}
+  } catch {
+    // A `new` target that does not exist yet: resolve the deepest EXISTING
+    // ancestor and rejoin the absent remainder, so the caller's spelling
+    // cannot split the lock — the OS hands different spellings of one path
+    // to different processes (macOS: /var vs /private/var in process.cwd();
+    // Windows: 8.3 short names in the temp dir), and two launches that
+    // spelled the same target differently keyed two locks and both ran.
+    const tail = [];
+    let head = projectDir;
+    for (;;) {
+      const parent = dirname(head);
+      if (parent === head) break; // ran out of ancestors: keep the resolved spelling
+      tail.unshift(basename(head));
+      try {
+        head = realpathSync.native(parent);
+        real = tail.length ? join(head, ...tail) : head;
+        break;
+      } catch {
+        head = parent;
+      }
+    }
+  }
   const key = process.platform === 'win32' ? real.toLowerCase() : real;
   return join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
 }
@@ -1967,7 +1991,7 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false, what 
         const why = `cannot create ${lockLabel} ${lockPath} (${err?.code ?? err})`;
         if (required) die(`${why} — refusing to modify the project unlocked`);
         FAIL(`idea2prototype: ${why} — running without it`);
-        return fn();
+        return fn(lockPath);
       }
     }
     // A lock that vanished between our create and these reads was released:
@@ -2049,7 +2073,7 @@ async function withProjectLock(projectDir, waitMs, fn, { required = false, what 
       ownMeta = await writeLockMeta(lockPath, ownMaxAgeMs);
       if (!ownMeta) FAIL(`idea2prototype: could not record ${lockPath}.meta — i2p doctor and concurrent runs will treat this run as stale after the default 30 minutes and may take over the lock`);
     }
-    return await fn();
+    return await fn(lockPath);
   } finally {
     process.off('exit', release);
     release();

@@ -1177,6 +1177,62 @@ test('a new that dies discarding its staging directory releases its target lock'
   assert.equal(existsSync(lockPath), false, 'the dying run must release the lock it took over');
 });
 
+// Loop J, review round: with the temp dir pointed AT the target, the
+// acquired lock file lands inside the directory being built — the
+// under-lock re-check must not count this run's own lock as user contents
+// and refuse the honest build. (The re-check introduced the regression; the
+// pre-lock fast-path check never sees the lock, which is created after it.)
+test('new builds into an empty target that is also the temp dir, not counting its own lock as contents', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock4-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const target = join(cwd, 'app');
+  await mkdir(target); // empty target that is also the child's temp dir
+  const env = process.platform === 'win32'
+    ? { ...process.env, TMP: target, TEMP: target }
+    : { ...process.env, TMPDIR: target };
+  await i2p(['new', 'app', '--template', 'web'], { cwd, env, timeout: 60_000 });
+  assert.equal(existsSync(join(target, '.idea2prototype.json')), true, 'the scaffold must be built');
+  const leftovers = (await readdir(target)).filter((name) => name.startsWith('idea2prototype-') && name.endsWith('.lock'));
+  assert.deepEqual(leftovers, [], 'the lock must not be left inside the scaffold');
+});
+
+// Loop J, review round 2: the CI lanes caught the alias hole in the key — a
+// `new` target that does not exist yet keyed the lock on the caller's
+// SPELLING, and the OS hands different spellings to different processes
+// (macOS: /var vs /private/var; Windows: 8.3 short names in the temp dir).
+// Two launches spelling the same target differently keyed two locks and
+// both ran. The key is now canonical — deepest existing ancestor resolved,
+// absent remainder rejoined — so the spelling cannot split the lock.
+// (POSIX-only probe: it needs a symlink; on Windows the CI lanes pin the
+// short-name alias through the absent-target tests above.)
+test('two news that spell the same not-yet-existing target differently still share one lock', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows symlinks need privileges; the CI lanes pin the Windows alias (8.3 short names) directly');
+    return;
+  }
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock5-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  await mkdir(join(cwd, 'real'));
+  await symlink('real', join(cwd, 'alias')); // a second spelling of the same directory
+  const lockPath = newLockPath(join(cwd, 'real', 'app')); // the canonical spelling's key
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, String(process.pid)); // alive: this test process
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'alias/app', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'the aliased spelling must hit the same lock');
+  assert.equal(child.exitCode, null, 'new must wait, not build alongside the holder');
+  await rm(lockPath); // the holder lets go
+  assert.equal(await exited, 0, stderr);
+  assert.equal(existsSync(join(cwd, 'real', 'app', '.idea2prototype.json')), true, 'the scaffold must be built through the alias after the wait');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released when the build is done');
+});
+
 // #52/#53/#57: everything `new` validates happens BEFORE any file is written,
 // and unknown flags die on every command instead of being silently ignored.
 test('new rejects reserved Windows device names and over-long names before writing', async (t) => {
