@@ -9,7 +9,7 @@ import { realpathSync, existsSync, readdirSync } from 'node:fs';
 import { request } from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const run = promisify(execFile);
@@ -1062,6 +1062,115 @@ test('new leaves a target that appears mid-build untouched (POSIX)', async (t) =
   );
   assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'staging must be discarded');
   assert.equal((await readdir(join(cwd, 'app'))).length, 0, 'the concurrent empty target must be untouched');
+});
+
+// Loop J: two concurrent `new` launches into the same target directory both
+// passed the empty check and interleaved their copies (a double-launch mostly
+// produced one clean scaffold and one loud loser, but the loser's failure
+// point was timing-dependent). `new` now takes the same per-path lock as the
+// project commands, keyed on the resolved target.
+test('new waits for a live lock holder on the same target and takes over a dead one', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const lockOf = (dir) => {
+    // The engine keys the lock on realpathSync.native with a resolved-path
+    // fallback while the target is still absent — replicate exactly.
+    let real;
+    try { real = realpathSync.native(dir); } catch { real = dir; }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real;
+    return join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  };
+  const lockPath = lockOf(resolve(cwd, 'app'));
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, '2147483646'); // no such process: taken over at once
+  await i2p(['new', 'app', '--template', 'web'], { cwd, timeout: 60_000 });
+  assert.equal(existsSync(join(cwd, 'app', '.idea2prototype.json')), true, 'the scaffold must be built after the takeover');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released when the build is done');
+
+  // alive holder (this test process): a second `new`, into a fresh target, must wait
+  const lockPath2 = lockOf(resolve(cwd, 'app2'));
+  t.after(() => rm(lockPath2, { force: true }));
+  await writeFile(lockPath2, String(process.pid));
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'app2', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'new did not wait for the live holder');
+  assert.equal(child.exitCode, null, 'new must wait, not build alongside the holder');
+  await rm(lockPath2); // the holder lets go
+  assert.equal(await exited, 0, stderr);
+  assert.equal(existsSync(join(cwd, 'app2', '.idea2prototype.json')), true, 'the scaffold must be built after the wait');
+  assert.equal(existsSync(lockPath2), false, 'the lock must be released when the build is done');
+});
+
+// Loop J, the honest loser: the holder fills the target while our `new`
+// waits. The waiter re-checks under the lock and refuses ("exists and is not
+// empty"), never touching a file that appeared after its own fast-path check
+// passed. An empty target exists, so the in-place build branch is the one
+// being refused.
+test('a second new into a target filled while it waited for the lock refuses it untouched', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock2-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const target = resolve(cwd, 'app');
+  await mkdir(target); // empty target: the build would run in place
+  let real;
+  try { real = realpathSync.native(target); } catch { real = target; }
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, String(process.pid)); // alive: this test process
+  const child = spawn(process.execPath, [SCRIPT, 'new', 'app', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  t.after(() => child.kill());
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c; });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null && !/waiting for another run/.test(stderr)) await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /waiting for another run \(pid \d+\)/, 'new did not wait for the live holder');
+  await writeFile(join(target, 'user-file.txt'), 'hands off'); // the user fills the empty target meanwhile
+  await rm(lockPath); // the holder lets go
+  assert.equal(await exited, 1, stderr);
+  assert.match(stderr, /exists and is not empty — idea2prototype never overwrites existing files/, 'the waiter must refuse honestly');
+  assert.deepEqual(await readdir(target), ['user-file.txt'], 'the file that appeared while it waited must be the only one there');
+  assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'no staging directory may be left');
+  assert.equal(existsSync(lockPath), false, 'the lock must be released by the refusing run');
+});
+
+// Loop J, the dying holder: a `new` that fails mid-copy (H4's EIO injection)
+// discards its staging and dies — the exit hook must still release the
+// target lock. The planted stale lock makes this honest: it is taken over
+// first, so a pre-lock engine leaves it behind and fails this test.
+test('a new that dies discarding its staging directory releases its target lock', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.19)');
+    return;
+  }
+  const preload = pathToFileURL(join(HERE, 'fixtures', 'new-cp-fail-preload.mjs')).href;
+  const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock3-'));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const target = resolve(cwd, 'app');
+  let real;
+  try { real = realpathSync.native(target); } catch { real = target; }
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  t.after(() => rm(lockPath, { force: true }));
+
+  await writeFile(lockPath, '2147483646'); // stale: taken over before the build
+  await assert.rejects(
+    run(process.execPath, ['--import', preload, SCRIPT, 'new', 'app', '--template', 'web'], { cwd, timeout: 60_000 }),
+    (err) => {
+      assert.match(err.stderr, /could not create "app" — the partial scaffold was discarded \(EIO\)/);
+      return true;
+    },
+  );
+  assert.equal(existsSync(target), false, 'target must stay absent');
+  assert.equal((await readdir(cwd)).filter((name) => name.startsWith('.i2p-')).length, 0, 'staging must be discarded');
+  assert.equal(existsSync(lockPath), false, 'the dying run must release the lock it took over');
 });
 
 // #52/#53/#57: everything `new` validates happens BEFORE any file is written,
