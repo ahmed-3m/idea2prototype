@@ -9,7 +9,7 @@ import { realpathSync, existsSync, readdirSync } from 'node:fs';
 import { request } from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const run = promisify(execFile);
@@ -1069,18 +1069,28 @@ test('new leaves a target that appears mid-build untouched (POSIX)', async (t) =
 // produced one clean scaffold and one loud loser, but the loser's failure
 // point was timing-dependent). `new` now takes the same per-path lock as the
 // project commands, keyed on the resolved target.
+//
+// The engine keys that lock on resolve(process.cwd(), dir), and the OS
+// reports process.cwd() in PHYSICAL form — on macOS the temp dir is a
+// /var -> /private/var symlink, so hashing the logical tmpdir() spelling
+// (macOS CI caught this) plants a lock the child never sees. Replicate the
+// child's key: realpath the target when it exists, else physicalize the
+// existing parent and rejoin the name (the engine's own realpath fallback).
+const newLockPath = (target) => {
+  let real;
+  try {
+    real = realpathSync.native(target);
+  } catch {
+    real = join(realpathSync.native(dirname(target)), basename(target));
+  }
+  const key = process.platform === 'win32' ? real.toLowerCase() : real;
+  return join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+};
+
 test('new waits for a live lock holder on the same target and takes over a dead one', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock-'));
   t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
-  const lockOf = (dir) => {
-    // The engine keys the lock on realpathSync.native with a resolved-path
-    // fallback while the target is still absent — replicate exactly.
-    let real;
-    try { real = realpathSync.native(dir); } catch { real = dir; }
-    const key = process.platform === 'win32' ? real.toLowerCase() : real;
-    return join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
-  };
-  const lockPath = lockOf(resolve(cwd, 'app'));
+  const lockPath = newLockPath(resolve(cwd, 'app'));
   t.after(() => rm(lockPath, { force: true }));
 
   await writeFile(lockPath, '2147483646'); // no such process: taken over at once
@@ -1089,7 +1099,7 @@ test('new waits for a live lock holder on the same target and takes over a dead 
   assert.equal(existsSync(lockPath), false, 'the lock must be released when the build is done');
 
   // alive holder (this test process): a second `new`, into a fresh target, must wait
-  const lockPath2 = lockOf(resolve(cwd, 'app2'));
+  const lockPath2 = newLockPath(resolve(cwd, 'app2'));
   t.after(() => rm(lockPath2, { force: true }));
   await writeFile(lockPath2, String(process.pid));
   const child = spawn(process.execPath, [SCRIPT, 'new', 'app2', '--template', 'web'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1117,10 +1127,7 @@ test('a second new into a target filled while it waited for the lock refuses it 
   t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   const target = resolve(cwd, 'app');
   await mkdir(target); // empty target: the build would run in place
-  let real;
-  try { real = realpathSync.native(target); } catch { real = target; }
-  const key = process.platform === 'win32' ? real.toLowerCase() : real;
-  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const lockPath = newLockPath(target);
   t.after(() => rm(lockPath, { force: true }));
 
   await writeFile(lockPath, String(process.pid)); // alive: this test process
@@ -1154,10 +1161,7 @@ test('a new that dies discarding its staging directory releases its target lock'
   const cwd = await mkdtemp(join(tmpdir(), 'i2p-newlock3-'));
   t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   const target = resolve(cwd, 'app');
-  let real;
-  try { real = realpathSync.native(target); } catch { real = target; }
-  const key = process.platform === 'win32' ? real.toLowerCase() : real;
-  const lockPath = join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+  const lockPath = newLockPath(target);
   t.after(() => rm(lockPath, { force: true }));
 
   await writeFile(lockPath, '2147483646'); // stale: taken over before the build
