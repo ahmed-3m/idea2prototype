@@ -1187,9 +1187,23 @@ test('new builds into an empty target that is also the temp dir, not counting it
   t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   const target = join(cwd, 'app');
   await mkdir(target); // empty target that is also the child's temp dir
+  // Point the temp dir at the target through an ALIAS spelling (a symlink on
+  // POSIX, a junction on Windows): the OS hands different spellings of one
+  // path to different processes (/var -> /private/var on macOS, 8.3 short
+  // names on Windows runners), and the run must still recognize its own
+  // lock file inside the target — by identity, not by spelling. (macOS CI
+  // caught the string compare; the alias makes every platform exercise it.)
+  const alias = join(cwd, 'app-tmp-alias');
+  let tmp = target;
+  try {
+    await symlink(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    tmp = alias;
+  } catch {
+    // no symlink privilege: the direct spelling still covers the scenario
+  }
   const env = process.platform === 'win32'
-    ? { ...process.env, TMP: target, TEMP: target }
-    : { ...process.env, TMPDIR: target };
+    ? { ...process.env, TMP: tmp, TEMP: tmp }
+    : { ...process.env, TMPDIR: tmp };
   await i2p(['new', 'app', '--template', 'web'], { cwd, env, timeout: 60_000 });
   assert.equal(existsSync(join(target, '.idea2prototype.json')), true, 'the scaffold must be built');
   const leftovers = (await readdir(target)).filter((name) => name.startsWith('idea2prototype-') && name.endsWith('.lock'));

@@ -160,13 +160,23 @@ async function cmdNew(rest) {
   // sidecar: `new` holds the lock for seconds and uses the default stale
   // age a waiter already assumes when the sidecar is absent.
   await withProjectLock(target, lockWaitMs(), async (lockPath) => {
-    // The acquired lock is not user contents: with the temp dir pointed at
-    // the target, the lock file lands inside the directory this run is
-    // about to build — count every entry except that one file.
-    if (existsSync(target) && readdirSyncSafe(target).some((name) => join(target, name) !== lockPath)) {
-      die(`"${target}" exists and is not empty — idea2prototype never overwrites existing files`);
-    }
     if (existsSync(target)) {
+      // The acquired lock is not user contents: with the temp dir pointed
+      // at the target, the lock file lands inside the directory this run is
+      // about to build. It is recognized by identity, not spelling — the
+      // OS hands different spellings of one path to different processes
+      // (an aliased temp dir made the string compare refuse the run's own
+      // lock), so both sides are realpath'd before comparing.
+      let lockReal = null;
+      try { lockReal = realpathSync.native(lockPath); } catch {}
+      const foreign = lockReal
+        ? readdirSyncSafe(target).filter((name) => {
+            try { return realpathSync.native(join(target, name)) !== lockReal; } catch { return true; }
+          })
+        : readdirSyncSafe(target);
+      if (foreign.length > 0) {
+        die(`"${target}" exists and is not empty — idea2prototype never overwrites existing files`);
+      }
       // rename() onto an existing directory is EPERM on Windows (verified), and
       // deleting the user's empty directory is forbidden.
       await buildScaffold(target);
