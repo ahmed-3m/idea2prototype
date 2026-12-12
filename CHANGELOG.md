@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
 Fixes from the 2026-12-07 review, security first, each with a regression test that fails on the pre-fix code:
 
