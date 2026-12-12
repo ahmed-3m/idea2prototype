@@ -19,7 +19,7 @@
 // (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
 // scales with it on all Nodes).
 import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
-import { constants as fsConstants, existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { constants as fsConstants, existsSync, lstatSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -163,18 +163,21 @@ async function cmdNew(rest) {
     if (existsSync(target)) {
       // The acquired lock is not user contents: with the temp dir pointed
       // at the target, the lock file lands inside the directory this run is
-      // about to build. It is recognized by identity, not spelling — the
-      // OS hands different spellings of one path to different processes
-      // (an aliased temp dir made the string compare refuse the run's own
-      // lock), so both sides are realpath'd before comparing.
+      // about to build. Exempt exactly that one directory entry — same
+      // name, same canonical parent, a real file — never a path that merely
+      // POINTS at the lock: a symlink planted while this run waited also
+      // realpaths to the lock's identity, and exempting it would let the
+      // build replace the user's link.
       let lockReal = null;
       try { lockReal = realpathSync.native(lockPath); } catch {}
-      const foreign = lockReal
-        ? readdirSyncSafe(target).filter((name) => {
-            try { return realpathSync.native(join(target, name)) !== lockReal; } catch { return true; }
-          })
-        : readdirSyncSafe(target);
-      if (foreign.length > 0) {
+      let realTarget = null;
+      try { realTarget = realpathSync.native(target); } catch {}
+      const ownLockEntry = (name) => {
+        if (!lockReal || !realTarget || name !== basename(lockReal)) return false;
+        if (realTarget !== dirname(lockReal)) return false;
+        try { return !lstatSync(join(target, name)).isSymbolicLink(); } catch { return false; }
+      };
+      if (readdirSyncSafe(target).some((name) => !ownLockEntry(name))) {
         die(`"${target}" exists and is not empty — idea2prototype never overwrites existing files`);
       }
       // rename() onto an existing directory is EPERM on Windows (verified), and
@@ -660,9 +663,39 @@ function projectLockPath(projectDir) {
         head = parent;
       }
     }
+    if (process.platform !== 'win32' && volumeCaseInsensitive(head)) {
+      // Case-insensitive volumes (macOS's default) fold 'App' and 'app'
+      // into one directory, so equivalent spellings of an absent target
+      // must share one key; a case-sensitive volume keeps every spelling.
+      real = real.toLowerCase();
+    }
   }
   const key = process.platform === 'win32' ? real.toLowerCase() : real;
   return join(tmpdir(), `idea2prototype-${createHash('sha1').update(key).digest('hex').slice(0, 16)}.lock`);
+}
+
+// Probed once per run on the TARGET'S OWN volume — the temp dir where the
+// lock lives can be a different volume with different rules — by trying to
+// create two file names that differ only in case; EEXIST means the volume
+// folded them. A probe that cannot run (an unwritable ancestor) leaves the
+// case-sensitive behavior.
+let caseInsensitiveVolume;
+function volumeCaseInsensitive(dir) {
+  if (caseInsensitiveVolume !== undefined) return caseInsensitiveVolume;
+  const name = `i2p-case-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const lower = join(dir, name);
+  const upper = join(dir, name.toUpperCase());
+  caseInsensitiveVolume = false;
+  try {
+    writeFileSync(lower, 'x', { flag: 'wx' });
+    writeFileSync(upper, 'x', { flag: 'wx' });
+  } catch (err) {
+    caseInsensitiveVolume = err?.code === 'EEXIST';
+  } finally {
+    try { unlinkSync(lower); } catch {}
+    try { unlinkSync(upper); } catch {}
+  }
+  return caseInsensitiveVolume;
 }
 
 async function checkLock(projectDir) {
