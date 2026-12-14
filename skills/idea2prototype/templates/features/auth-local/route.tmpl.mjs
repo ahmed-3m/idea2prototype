@@ -4,10 +4,18 @@
 //   methods: { GET: requireAuth(async (ctx) => [200, { hello: ctx.user.username }]) }
 import { createHmac, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const USERS_FILE = join(process.cwd(), 'data', 'users.json');
-const SECRET_FILE = join(process.cwd(), 'data', '.auth-secret');
+// Paths are anchored to this file, not to the shell's working directory:
+// `node my-app/server.mjs` from the parent folder must find the same data/.
+const PROJECT_DIR = fileURLToPath(new URL('..', import.meta.url)); // this file lives in routes/
+// Stores live in I2P_DATA_DIR when it is set — `check` points it at a
+// throwaway directory so generated tests never touch the live data/ a running
+// `npm start` is using. Unset, it is data/ in the project directory.
+const DATA_DIR = process.env.I2P_DATA_DIR ? resolve(process.env.I2P_DATA_DIR) : join(PROJECT_DIR, 'data');
+const USERS_FILE = join(DATA_DIR, 'users.json');
+const SECRET_FILE = join(DATA_DIR, '.auth-secret');
 const COOKIE_NAME = 'i2p_session';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -75,7 +83,7 @@ async function renameWithRetry(from, to) {
 let persistChain = Promise.resolve();
 function persistUsers() {
   const write = persistChain.then(async () => {
-    await mkdir(join(process.cwd(), 'data'), { recursive: true });
+    await mkdir(DATA_DIR, { recursive: true });
     const tmp = `${USERS_FILE}.${process.pid}.tmp`;
     await writeFile(tmp, JSON.stringify(await loadUsers(), null, 2));
     await renameWithRetry(tmp, USERS_FILE);
@@ -114,7 +122,7 @@ async function getSecret() {
       const secret = randomUUID();
       const tmp = `${SECRET_FILE}.${process.pid}.tmp`;
       try {
-        await mkdir(join(process.cwd(), 'data'), { recursive: true });
+        await mkdir(DATA_DIR, { recursive: true });
         await writeFile(tmp, `${secret}\n`, { mode: 0o600 });
         await renameWithRetry(tmp, SECRET_FILE);
       } catch (err) {

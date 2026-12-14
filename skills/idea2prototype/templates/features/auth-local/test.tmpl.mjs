@@ -12,8 +12,9 @@ function firstCookie(res) {
 test('auth-local full session flow', async () => {
   const app = await start(0);
   const base = `http://127.0.0.1:${app.port}`;
-  // Unique identity per run: data/users.json persists between `check` runs,
-  // so a fixed username would 409 on the second run. Keep it <= 32 chars
+  // Unique identity per run: `check` gives each run a fresh store, but a
+  // bare `node --test` reuses data/users.json, where a fixed username would
+  // 409 on the second run. Keep it <= 32 chars
   // (route-side username validation).
   const username = `alice_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
   try {
@@ -75,8 +76,9 @@ test('auth-local full session flow', async () => {
 test('login refuses a non-string password with 401', async () => {
   const app = await start(0);
   const base = `http://127.0.0.1:${app.port}`;
-  // Unique identity per run: data/users.json persists between `check` runs,
-  // so a fixed username would 409 on the second run. Keep it <= 32 chars
+  // Unique identity per run: `check` gives each run a fresh store, but a
+  // bare `node --test` reuses data/users.json, where a fixed username would
+  // 409 on the second run. Keep it <= 32 chars
   // (route-side username validation).
   const username = `bob_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
   try {

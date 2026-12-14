@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { start } from '../server.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json' };
@@ -36,7 +38,8 @@ test('echo job runs in the background and persists', async () => {
     assert.equal(settled.attempts, 1);
 
     // the store file exists — jobs survive a server restart
-    assert.ok(existsSync('data/jobs.json'));
+    // check runs this suite with I2P_DATA_DIR set to a throwaway directory
+    assert.ok(existsSync(join(process.env.I2P_DATA_DIR || fileURLToPath(new URL('../data', import.meta.url)), 'jobs.json')));
   } finally {
     await app.close();
   }

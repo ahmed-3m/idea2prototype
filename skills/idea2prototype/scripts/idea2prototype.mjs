@@ -3,7 +3,7 @@
 // Zero dependencies. Requires Node >= 18.17 (built-in test runner with TAP reporter).
 //
 // Commands:
-//   idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."]
+//   idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."] [--pin npx|path]
 //   idea2prototype add <feature>     api-crud --resource <name> | auth-local | upload | rate-limit
 //                                    | cors | sse | worker-jobs | validation
 //   idea2prototype check [dir] [--json]     syntax + tests + boot, compact verdict
@@ -18,7 +18,7 @@
 // FILE on Node 20.11–20.x and 21.2–23; on older Nodes without --test-timeout
 // (Node < 20.11, 21.0–21.1) it sets only the whole-run spawn budget (which
 // scales with it on all Nodes).
-import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { constants as fsConstants, existsSync, lstatSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -36,18 +36,32 @@ const TEXT_EXTENSIONS = new Set(['.md', '.json', '.html', '.js', '.mjs', '.css',
 const SAY = (...args) => console.log(...args);
 const FAIL = (...args) => console.error(...args);
 
-// The scaffold's `npm run check` must keep invoking the engine that built it.
-// From a published install (npx cache, npm i -g) the engine lives inside a
-// volatile node_modules dir that a cache clean or a second machine erases —
-// pin the registry coordinates instead, which re-fetch the exact version.
-// From a source checkout (repo clone, plugin cache) the local path is stable.
+// The scaffold's `npm run check` must keep invoking the engine version that
+// built it, and must work wherever the project goes: a teammate's clone, CI.
+// An absolute engine path does neither — it names this machine, and an npx
+// cache, npm i -g, tarball or plugin install can vanish under it (#43, #56,
+// #104). So the default pin is registry coordinates (npx re-fetches the exact
+// version; network on first use, cached after). The one exception is a
+// development checkout of this repository, where the point is to run the
+// working tree's engine. `new --pin path|npx` overrides the guess.
 // The JSON.stringify wrapper keeps the command embeddable in package.json.
-function engineCheckCommand() {
-  const enginePath = fileURLToPath(import.meta.url);
-  const command = enginePath.includes(join('node_modules', PKG_NAME))
-    ? `npx -y ${PKG_NAME}@${VERSION} check`
-    : `node "${enginePath}" check`;
+function engineCheckCommand(pin = defaultPin()) {
+  const command = pin === 'path'
+    ? `node "${fileURLToPath(import.meta.url)}" check`
+    : `npx -y ${PKG_NAME}@${VERSION} check`;
   return JSON.stringify(command).slice(1, -1); // embed inside the template's JSON string value
+}
+
+// A development checkout: the repository root (three levels above this
+// scripts/ folder) is a git work tree, outside node_modules and outside a
+// plugin host's folder (.claude/plugins/…, .cursor/plugins/…) — a host may
+// clone the marketplace with its .git, and that copy is an install.
+function defaultPin() {
+  const repoRoot = resolve(HERE, '..', '..', '..');
+  const parts = repoRoot.split(/[\\/]+/).map((p) => p.toLowerCase());
+  if (parts.includes('node_modules')) return 'npx';
+  if (parts.some((p, i) => p === 'plugins' && parts.slice(0, i).some((q) => q.startsWith('.')))) return 'npx';
+  return existsSync(join(repoRoot, '.git')) ? 'path' : 'npx';
 }
 
 // ---------------------------------------------------------------------------
@@ -69,9 +83,13 @@ async function makeStagingDir(parent) {
 }
 
 async function cmdNew(rest) {
-  const opts = parseFlags(rest, ['template', 'name', 'idea']);
+  const opts = parseFlags(rest, ['template', 'name', 'idea', 'pin']);
   const dir = opts._[0];
-  if (!dir) die('usage: idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."]');
+  if (!dir) die('usage: idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."] [--pin npx|path]');
+  if (opts.pin !== undefined && opts.pin !== 'npx' && opts.pin !== 'path') {
+    die(`invalid --pin value "${opts.pin}" — use npx (portable: any machine, CI) or path (this engine file: offline, this machine only)`);
+  }
+  const pin = opts.pin ?? defaultPin();
   checkPositionalCount(opts, 1, 'new takes one directory name (new <dir>)');
 
   const template = opts.template ?? 'web';
@@ -143,7 +161,7 @@ async function cmdNew(rest) {
       '{{name}}': name,
       '{{slug}}': slug,
       '{{idea}}': idea,
-      __IDEA2PROTOTYPE_CMD__: engineCheckCommand(),
+      __IDEA2PROTOTYPE_CMD__: engineCheckCommand(pin),
     });
     const markerPath = join(dest, '.idea2prototype.json');
     const marker = JSON.parse(await readFile(markerPath, 'utf8'));
@@ -219,7 +237,7 @@ async function cmdNew(rest) {
   } else {
     SAY(`  run:    cd ${dir} && ${template === 'cli' ? 'node cli.mjs help' : 'npm start'}`);
   }
-  SAY(`  verify: cd ${dir} && npm run check`);
+  SAY(`  verify: cd ${dir} && npm run check${pin === 'npx' ? `   (runs ${PKG_NAME}@${VERSION} via npx; --pin path for offline use)` : ''}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -849,7 +867,40 @@ async function checkSpec(projectDir) {
       detail: 'PROTOTYPE.md has untouched placeholder — fill Goal and Core flows',
     };
   }
-  return { name: 'spec', status: 'pass', detail: 'PROTOTYPE.md spec initialized' };
+  // A fresh scaffold (and a brainstorm2idea handoff of an unfilled brief)
+  // has the headings but no content: bare "-" / "1." items, HTML comments,
+  // "TODO:" placeholders. Judge only sections that exist — a spec someone
+  // restructured is theirs.
+  const flows = /^##\s+Public API\s*$/im.test(content) ? 'Public API' : 'Core flows';
+  const judged = [['Goal', 'Goal'], [flows, 'Core flows|Public API']]
+    .map(([label, heading]) => ({ label, items: specSectionItems(content, heading) }))
+    .filter(({ items }) => items !== null);
+  const empty = judged.filter(({ items }) => items.length === 0).map(({ label }) => label);
+  if (empty.length) {
+    return {
+      name: 'spec',
+      status: 'note',
+      detail: `PROTOTYPE.md ${empty.join(' and ')} ${empty.length > 1 ? 'are' : 'is'} still empty — fill ${empty.length > 1 ? 'them' : 'it'} before coding`,
+    };
+  }
+  if (!judged.length) return { name: 'spec', status: 'pass', detail: 'PROTOTYPE.md present (no Goal or Core flows section to judge)' };
+  return { name: 'spec', status: 'pass', detail: `PROTOTYPE.md ${judged.map(({ label }) => label).join(' and ')} filled` };
+}
+
+// Filled lines under "## <heading>" (heading is a regex alternation), or null
+// when the section is absent. List items and prose both count; HTML comments,
+// bare "-" / "1." markers, and TODO placeholders do not.
+function specSectionItems(content, heading) {
+  const text = content.replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '');
+  const match = new RegExp(`^##\\s+(?:${heading})\\s*$`, 'im').exec(text);
+  if (!match) return null;
+  const rest = text.slice(match.index + match[0].length);
+  const next = rest.search(/^##\s/m);
+  const body = next === -1 ? rest : rest.slice(0, next);
+  return body
+    .split('\n')
+    .map((line) => line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '').trim())
+    .filter((item) => item && !/^TODO\b/i.test(item));
 }
 
 async function checkRoutesVsManifest(projectDir, marker) {
@@ -1065,10 +1116,29 @@ async function runChecks(projectDir, asJson, mode = 'check') {
   const steps = [];
   const syntax = await stepSyntax(projectDir, marker);
   steps.push(syntax);
-  const tests = await stepTests(projectDir, syntax.status === 'pass');
-  steps.push(tests);
-  const boot = await stepBoot(projectDir, tests, marker);
-  steps.push(boot);
+  // Tests and boot write to a throwaway store directory (I2P_DATA_DIR, which
+  // every generated store honors), never the project's live data/: a check
+  // used to leave test accounts and jobs behind on every run, and could
+  // clobber the store of an `npm start` serving a demo from the same dir.
+  // check only judges, so an unusable temp dir warns (like the lock) instead
+  // of withholding the verdict.
+  let dataDir = null;
+  try {
+    dataDir = await mkdtemp(join(tmpdir(), 'idea2prototype-data-'));
+  } catch (err) {
+    FAIL(`idea2prototype: cannot create a throwaway data directory in ${tmpdir()} (${err?.code ?? err}) — tests and boot use the project's data/`);
+  }
+  const runEnv = dataDir ? { I2P_DATA_DIR: dataDir } : {};
+  let tests;
+  let boot;
+  try {
+    tests = await stepTests(projectDir, syntax.status === 'pass', runEnv, marker);
+    steps.push(tests);
+    boot = await stepBoot(projectDir, tests, marker, runEnv);
+    steps.push(boot);
+  } finally {
+    if (dataDir) await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+  }
 
   // An empty directory is not a project: judge mode must not hand out a
   // green verdict for a dir with nothing to check (no sources, no tests).
@@ -1334,9 +1404,10 @@ async function stepSyntax(projectDir, marker) {
   }
   for (const file of frontendFiles) {
     const source = (await readFile(file, 'utf8')).replace(/^\uFEFF/, '');
-    if (!parsesClean(source, 'module') && !parsesClean(source, 'commonjs')) {
+    const isModule = file.endsWith('.mjs');
+    if (!parsesClean(source, 'module') && (isModule || !parsesClean(source, 'commonjs'))) {
       const rel = relative(projectDir, file).split(sep).join('/');
-      failures.push(`${rel}: does not parse as ESM or classic script`);
+      failures.push(`${rel}: does not parse as ${isModule ? 'an ES module' : 'ESM or classic script'}`);
     }
   }
   const total = serverFiles.length + frontendFiles.length;
@@ -1473,7 +1544,7 @@ function spawnBudgetMs(perTestMs, fileCount) {
   return Math.min(cap, Math.max(10_000, Math.max(6 * perTestMs, 2 * perTestMs * fileCount)));
 }
 
-async function stepTests(projectDir, syntaxPassed) {
+async function stepTests(projectDir, syntaxPassed, runEnv = {}, marker = null) {
   if (!syntaxPassed) return { name: 'tests', status: 'skip', detail: 'skipped (syntax failed)', cause: 'syntax' };
   const testFiles = (await discoverTestFiles(projectDir)).map((f) => relative(projectDir, f));
   if (!testFiles.length) {
@@ -1489,7 +1560,12 @@ async function stepTests(projectDir, syntaxPassed) {
   // Pass explicit file paths: glob args to `node --test` are Node >= 21 only.
   // Strip NODE_TEST_CONTEXT so a check spawned from inside a test runner
   // doesn't put the child into child-reporter mode (no TAP summary).
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT'));
+  // A scaffold's tests fetch 127.0.0.1; a HOST the user set for `npm start`
+  // (HOST=0.0.0.0, a LAN address) must not move the servers they start.
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT' && !(marker && k === 'HOST'))),
+    ...runEnv,
+  };
   // A root-level "--x-test.mjs" passed bare parses as a runner flag ("bad
   // option"). Pass dash-led paths absolute — a ./ prefix is not enough: the
   // runner normalizes it away before re-spawning the file.
@@ -1668,7 +1744,7 @@ async function stepTests(projectDir, syntaxPassed) {
   };
 }
 
-async function stepBoot(projectDir, testsStep, marker) {
+async function stepBoot(projectDir, testsStep, marker, runEnv = {}) {
   if (testsStep.status === 'fail') return { name: 'boot', status: 'skip', detail: 'skipped (tests failed)' };
   // A syntax failure is why nothing ran — importing broken code proves nothing.
   if (testsStep.cause === 'syntax') return { name: 'boot', status: 'skip', detail: 'skipped (syntax failed)' };
@@ -1683,6 +1759,9 @@ async function stepBoot(projectDir, testsStep, marker) {
   // boots a different app than `verify` from inside it.
   const previousCwd = process.cwd();
   process.chdir(projectDir);
+  // The tests step's env, applied in-process: the throwaway store directory,
+  // and no HOST for a scaffold (the probe asks 127.0.0.1).
+  const restoreEnv = overrideEnv({ ...runEnv, ...(marker ? { HOST: undefined } : {}) });
   // Keep project import/boot output off stdout so `check --json` stays valid
   // JSON, forwarding callbacks and backpressure `drain` from stderr to stdout.
   const origStdoutWrite = process.stdout.write;
@@ -1706,8 +1785,23 @@ async function stepBoot(projectDir, testsStep, marker) {
   } finally {
     process.stderr.off('drain', onStderrDrain);
     process.stdout.write = origStdoutWrite;
+    restoreEnv();
     process.chdir(previousCwd);
   }
+}
+
+// Set (or, for undefined, delete) env vars; returns a function that puts the
+// previous values back.
+function overrideEnv(changes) {
+  const saved = Object.fromEntries(Object.keys(changes).map((k) => [k, process.env[k]]));
+  const apply = (values) => {
+    for (const [k, v] of Object.entries(values)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  apply(changes);
+  return () => apply(saved);
 }
 
 async function bootLibrary(projectDir) {
@@ -1913,7 +2007,7 @@ function findExports(text) {
 function help() {
   SAY(`idea2prototype ${VERSION} — zero-dependency prototype scaffolds + verification`);
   SAY(``);
-  SAY(`  idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."]`);
+  SAY(`  idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."] [--pin npx|path]`);
   SAY(`  idea2prototype add <feature> [options]       api-crud --resource <n> | auth-local | upload | rate-limit | cors | sse | worker-jobs | validation`);
   SAY(`  idea2prototype check [dir] [--json]            syntax + tests + boot, compact verdict`);
   SAY(`  idea2prototype doctor [dir] [--json]           read-only project diagnostics`);
@@ -2197,7 +2291,8 @@ const SERVER_SKIP = new Set(['node_modules', '.git', 'public', 'data', 'dist', '
 const collectServerFiles = (root, onSkip, onRootError) =>
   collectJsFiles(root, { skip: SERVER_SKIP, keep: (name) => /\.(mjs|js)$/.test(name), onSkip, onRootError });
 
-// public/ is browser territory: .js only, dual-parsed (ESM, then classic).
+// public/ is browser territory: .js dual-parsed (ESM, then classic); .mjs is
+// always a module, so it must parse as ESM.
 const FRONTEND_SKIP = new Set(['node_modules', '.git']);
 const collectFrontendFiles = async (projectDir, onSkip) => {
   const publicDir = join(projectDir, 'public');
@@ -2211,7 +2306,7 @@ const collectFrontendFiles = async (projectDir, onSkip) => {
     onSkip?.();
     return [];
   }
-  return collectJsFiles(publicDir, { skip: FRONTEND_SKIP, keep: (name) => name.endsWith('.js'), onSkip });
+  return collectJsFiles(publicDir, { skip: FRONTEND_SKIP, keep: (name) => /\.m?js$/.test(name), onSkip });
 };
 
 function readdirSyncSafe(dir) {

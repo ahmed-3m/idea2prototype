@@ -34,7 +34,8 @@ test('queue persists across restarts', async () => {
   await reset();
   await enqueue('echo', { persist: true });
 
-  // Fresh module instance = simulated restart: reads data/jobs.json from disk.
+  // Fresh module instance = simulated restart: reads jobs.json from disk
+  // (data/, or I2P_DATA_DIR when check runs the suite).
   const restarted = await freshImport();
   const queued = await restarted.list({ status: 'queued' });
   assert.equal(queued.length, 1);
