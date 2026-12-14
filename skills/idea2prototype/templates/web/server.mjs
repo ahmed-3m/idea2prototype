@@ -17,6 +17,9 @@ const ROUTES_DIR = join(ROOT, 'routes');
 // HOST: loopback by default, so only this machine can reach the prototype.
 // HOST=0.0.0.0 npm start opens it to your network (a phone on the same Wi-Fi,
 // a container's port mapping) — anyone who can reach that address can use it.
+// Only `npm start` (this file run directly) reads HOST: start() called from
+// a test binds loopback, so a HOST left in the shell cannot move the server
+// the test fetches from 127.0.0.1.
 const HOST = process.env.HOST || '127.0.0.1';
 const WILDCARD_HOSTS = new Set(['0.0.0.0', '::']);
 
@@ -214,7 +217,7 @@ function sendJson(res, status, payload, headers = {}) {
   res.end(data);
 }
 
-export async function start(requestedPort = Number(process.env.PORT ?? 3000), maxRetries = 10) {
+export async function start(requestedPort = Number(process.env.PORT ?? 3000), maxRetries = 10, host = '127.0.0.1') {
   const apiRoutes = await loadApiRoutes();
 
   const server = createServer(async (req, res) => {
@@ -322,7 +325,7 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
       };
       server.once('error', onError);
       server.once('listening', onListening);
-      server.listen(p, HOST);
+      server.listen(p, host);
     });
 
   // Port hunting: with no explicit PORT, a busy 3000 falls forward to 3001,
@@ -344,7 +347,7 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
         throw new Error(`Port ${port} is already in use. Run with PORT=<number> npm start, or free port ${port}.`);
       }
       if (['ENOTFOUND', 'EAI_AGAIN', 'EADDRNOTAVAIL'].includes(err?.code)) {
-        throw new Error(`Cannot listen on HOST=${HOST} (${err.code}). Unset HOST to serve this machine only, or set HOST=0.0.0.0 to serve your network.`);
+        throw new Error(`Cannot listen on HOST=${host} (${err.code}). Unset HOST to serve this machine only, or set HOST=0.0.0.0 to serve your network.`);
       }
       throw err;
     }
@@ -362,7 +365,7 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
 const isMain = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
 if (isMain) {
   try {
-    const app = await start();
+    const app = await start(undefined, undefined, HOST);
     // Silent hunt by design: when the port fell forward, this URL line is
     // the single signal of where the app actually landed.
     console.log(`Idea2Prototype app running at http://${urlHost(HOST)}:${app.port}`);

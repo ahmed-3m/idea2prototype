@@ -872,7 +872,7 @@ async function checkSpec(projectDir) {
   // "TODO:" placeholders. Judge only sections that exist — a spec someone
   // restructured is theirs.
   const flows = /^##\s+Public API\s*$/im.test(content) ? 'Public API' : 'Core flows';
-  const judged = [['Goal', 'Goal'], [flows, 'Core flows|Public API']]
+  const judged = [['Goal', 'Goal'], [flows, flows]]
     .map(([label, heading]) => ({ label, items: specSectionItems(content, heading) }))
     .filter(({ items }) => items !== null);
   const empty = judged.filter(({ items }) => items.length === 0).map(({ label }) => label);
@@ -889,7 +889,8 @@ async function checkSpec(projectDir) {
 
 // Filled lines under "## <heading>" (heading is a regex alternation), or null
 // when the section is absent. List items and prose both count; HTML comments,
-// bare "-" / "1." markers, and TODO placeholders do not.
+// bare "-" / "1." markers, and "TODO:" placeholders do not — an item that
+// merely starts with the word ("Todo list for errands") is content.
 function specSectionItems(content, heading) {
   const text = content.replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '');
   const match = new RegExp(`^##\\s+(?:${heading})\\s*$`, 'im').exec(text);
@@ -900,7 +901,7 @@ function specSectionItems(content, heading) {
   return body
     .split('\n')
     .map((line) => line.trim().replace(/^(?:[-*+]|\d+[.)])(?:\s+|$)/, '').trim())
-    .filter((item) => item && !/^TODO\b/i.test(item));
+    .filter((item) => item && !/^TODO\s*:/i.test(item));
 }
 
 async function checkRoutesVsManifest(projectDir, marker) {
@@ -1120,19 +1121,31 @@ async function runChecks(projectDir, asJson, mode = 'check') {
   // every generated store honors), never the project's live data/: a check
   // used to leave test accounts and jobs behind on every run, and could
   // clobber the store of an `npm start` serving a demo from the same dir.
-  // check only judges, so an unusable temp dir warns (like the lock) instead
-  // of withholding the verdict.
+  // Only a scaffold's stores honor I2P_DATA_DIR: a foreign project (verify)
+  // keeps whatever I2P_DATA_DIR its own env configures. An unusable temp dir
+  // falls back to a throwaway dir inside the project; when neither can be
+  // made, the tests do not run at all rather than against the live data/.
   let dataDir = null;
-  try {
-    dataDir = await mkdtemp(join(tmpdir(), 'idea2prototype-data-'));
-  } catch (err) {
-    FAIL(`idea2prototype: cannot create a throwaway data directory in ${tmpdir()} (${err?.code ?? err}) — tests and boot use the project's data/`);
+  let dataDirError = null;
+  if (marker) {
+    try {
+      dataDir = await mkdtemp(join(tmpdir(), 'idea2prototype-data-'));
+    } catch (err) {
+      FAIL(`idea2prototype: cannot create a throwaway data directory in ${tmpdir()} (${err?.code ?? err}) — using one inside the project`);
+      try {
+        dataDir = await mkdtemp(join(projectDir, '.idea2prototype-check-data-'));
+      } catch (err2) {
+        dataDirError = err2;
+      }
+    }
   }
   const runEnv = dataDir ? { I2P_DATA_DIR: dataDir } : {};
   let tests;
   let boot;
   try {
-    tests = await stepTests(projectDir, syntax.status === 'pass', runEnv, marker);
+    tests = dataDirError
+      ? { name: 'tests', status: 'fail', detail: `cannot create a throwaway data directory (${dataDirError?.code ?? dataDirError}) — not running tests or boot against the project's live data/` }
+      : await stepTests(projectDir, syntax.status === 'pass', runEnv, marker);
     steps.push(tests);
     boot = await stepBoot(projectDir, tests, marker, runEnv);
     steps.push(boot);

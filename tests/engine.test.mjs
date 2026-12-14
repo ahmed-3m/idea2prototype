@@ -330,6 +330,20 @@ test('check ignores a HOST meant for npm start', async (t) => {
   assert.match(stdout, /PASS \(3\/3 passed\)/);
 });
 
+// Review of #96 (CodeRabbit): HOST is read only when server.mjs runs as
+// `npm start`. start() called from a test binds loopback, so the generated
+// suites, run directly with a HOST left in the shell, still reach the
+// servers they fetch from 127.0.0.1 (here an address no machine owns).
+test('generated suites run directly ignore a HOST meant for npm start', async (t) => {
+  for (const template of ['web', 'api']) {
+    const projectDir = await scaffold(t, { template, feature: 'auth-local' });
+    const files = (await readdir(join(projectDir, 'tests'))).filter((f) => f.endsWith('.test.mjs')).map((f) => `tests/${f}`);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT' && k !== 'I2P_DATA_DIR'));
+    env.HOST = '203.0.113.1';
+    await run(process.execPath, ['--test', ...files], { cwd: projectDir, env, timeout: 120_000 });
+  }
+});
+
 // #58.1: >10MB bodies used to get a TCP reset (curl exit 56, no status at
 // all) because readRawBody destroyed the socket before any response. The
 // server must answer 413 first and stay alive. Both server templates carry
@@ -938,6 +952,32 @@ test('verify boots a foreign project that serves only a static root (no /api/hea
   const { stdout } = await i2p(['verify', dir], { cwd: HERE });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
   assert.match(stdout, /GET \/api\/health -> 404, GET \/ -> 200/);
+});
+
+// Review of #97 (CodeRabbit): the throwaway store is for a scaffold's
+// stores. A foreign project keeps the I2P_DATA_DIR its own env configures,
+// for its tests and its boot.
+test('verify leaves a foreign project\'s own I2P_DATA_DIR alone', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-foreign-data-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configured = join(dir, 'fixtures');
+  await mkdir(join(dir, 'tests'));
+  await writeFile(
+    join(dir, 'server.mjs'),
+    "import { createServer } from 'node:http';\n" +
+      'export function start(port = 0) {\n' +
+      `  if (process.env.I2P_DATA_DIR !== ${JSON.stringify(configured)}) throw new Error('boot saw I2P_DATA_DIR=' + process.env.I2P_DATA_DIR);\n` +
+      '  const server = createServer((req, res) => { res.writeHead(200); res.end("ok"); });\n' +
+      '  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ server, port: server.address().port, close: () => new Promise((r) => server.close(() => r())) })));\n' +
+      '}\n',
+  );
+  await writeFile(
+    join(dir, 'tests', 'env.test.mjs'),
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\n" +
+      `test('configured data dir', () => assert.equal(process.env.I2P_DATA_DIR, ${JSON.stringify(configured)}));\n`,
+  );
+  const { stdout } = await i2p(['verify', dir], { cwd: HERE, env: { ...process.env, I2P_DATA_DIR: configured } });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
 });
 
 // #51: verify (judge mode) must judge projects by their REAL tests — Node's
@@ -2727,7 +2767,9 @@ test('lock meta sidecar never follows a pre-planted symlink on write, read, or r
 
 // Review of H7 (CodeRabbit): when the lock cannot be created at all, add used
 // to run UNLOCKED and could lose marker updates. add now refuses; check/verify
-// only judge, so they warn and still deliver a verdict.
+// only judge, so they warn and still deliver a verdict. The throwaway data
+// directory then falls back to one inside the project — never the live data/
+// — and is removed afterwards.
 test('an uncreatable lock makes add refuse and check warn but still judge', async (t) => {
   const projectDir = await scaffold(t, {});
   const before = await readFile(join(projectDir, '.idea2prototype.json'), 'utf8');
@@ -2740,8 +2782,11 @@ test('an uncreatable lock makes add refuse and check warn but still judge', asyn
   assert.equal(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'), before);
   const { stdout, stderr } = await i2p(['check'], { cwd: projectDir, env });
   assert.match(stderr, /cannot create the project lock .*running without it/);
-  assert.match(stderr, /cannot create a throwaway data directory .*use the project's data\//);
+  assert.match(stderr, /cannot create a throwaway data directory .*using one inside the project/);
   assert.match(stdout, /PASS/);
+  const left = await readdir(projectDir);
+  assert.ok(!left.includes('data'), 'check wrote the live data/');
+  assert.deepEqual(left.filter((f) => f.startsWith('.idea2prototype-check-data-')), [], 'check left its throwaway data directory behind');
 });
 
 // Review of H7 (CodeRabbit): two waiters that judged the same dead lock stale
@@ -3071,6 +3116,18 @@ test('doctor notes a spec whose Goal or Core flows are still empty', async (t) =
   await writeFile(specPath, '# Spec\r\n\r\n## Goal\r\n- TODO: Define the primary user problem\r\n\r\n## Core flows\r\nSomeone adds a todo and sees it listed.\r\n');
   const todo = await i2p(['doctor'], { cwd: projectDir });
   assert.match(todo.stdout, /spec\s+NOTE\s+PROTOTYPE\.md Goal is still empty/);
+
+  // Review (CodeRabbit): only a "TODO:" placeholder is empty — an item that
+  // starts with the word is content.
+  await writeFile(specPath, '# Spec\n\n## Goal\n- Todo list for shared errands\n\n## Core flows\n1. Add an errand and see it listed\n');
+  const word = await i2p(['doctor', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(word.stdout).checks.find((c) => c.name === 'spec').status, 'pass');
+
+  // Review (CodeRabbit): with both headings, the one named is the one read —
+  // a filled Core flows ahead of an empty Public API is not a filled API.
+  await writeFile(specPath, '# Spec\n\n## Goal\n- Slugify strings\n\n## Core flows\n1. Call slugify\n\n## Public API\n-\n');
+  const both = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(both.stdout, /spec\s+NOTE\s+PROTOTYPE\.md Public API is still empty/);
 
   await writeFile(specPath, FILLED_SPEC);
   const filled = await i2p(['doctor', '--json'], { cwd: projectDir });
