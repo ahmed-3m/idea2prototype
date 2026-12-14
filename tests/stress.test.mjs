@@ -219,7 +219,7 @@ async function snapshot(root, skip = new Set(['data', 'uploads', 'node_modules']
   return out.sort();
 }
 
-const ALL_FEATURES = [['api-crud', 'items'], ['api-crud', 'notes'], 'auth-local', 'upload', 'rate-limit', 'cors', 'sse', 'worker-jobs'];
+const ALL_FEATURES = [['api-crud', 'items'], ['api-crud', 'notes'], 'auth-local', 'upload', 'rate-limit', 'cors', 'sse', 'worker-jobs', 'validation'];
 const TEMPLATES = ['web', 'api', 'cli', 'worker', 'library'];
 
 // Node/engine internals that must never reach a client or an agent.
