@@ -299,7 +299,11 @@ test('servers bind HOST when set and keep the loopback default', async (t) => {
       const { port, stop, log } = await bootServer(t, projectDir, { HOST: '0.0.0.0' });
       try {
         assert.match(log(), new RegExp(`running at http://127\\.0\\.0\\.1:${port}`));
-        assert.match(log(), /HOST=0\.0\.0\.0: reachable beyond this machine/);
+        // bootServer returns on the "running at" line; the network lines and
+        // the warning are later writes that can land in a later chunk (macOS).
+        const warning = /HOST=0\.0\.0\.0: reachable beyond this machine/;
+        for (const until = Date.now() + 5_000; !warning.test(log()) && Date.now() < until;) await new Promise((r) => setTimeout(r, 50));
+        assert.match(log(), warning);
         const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(5_000) });
         assert.equal(res.status, 200);
       } finally {
