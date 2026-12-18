@@ -2,7 +2,7 @@
 
 Idea2Prototype prototype (worker template).
 
-- Run demo: `npm start` (or `node worker.mjs`). `npm start` runs the demo and replaces `data/jobs.json`.
+- Run: `npm start` (or `node worker.mjs`). It processes the jobs still queued in `data/jobs.json` and keeps the rest; an empty queue gets two demo jobs. `npm start -- --reset` empties the queue first.
 - Verify: `npm run check`
 - Spec: see `PROTOTYPE.md`
 

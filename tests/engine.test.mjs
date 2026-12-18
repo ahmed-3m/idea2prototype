@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, cp, symlink, utimes, chmod, stat, lstat } from 'node:fs/promises';
 import { existsSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
+import { lookup as lookupHost } from 'node:dns/promises';
 import { createHash, createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -217,8 +218,16 @@ test('add auth-local keeps the web project green', async (t) => {
 // Shared helper for the template-behavior tests: boot a scaffold's server as
 // a subprocess (its routes resolve from process.cwd()) and resolve once the
 // boot log names the port. Platform-branched kill mirrors the quarantine test.
-async function bootServer(t, projectDir) {
-  const child = spawn(process.execPath, ['server.mjs'], { cwd: projectDir, env: { ...process.env, PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+// A HOST in the caller's env would move the bind away from 127.0.0.1, so it
+// is dropped unless the test passes one in `env`.
+// fromParent runs `node app/server.mjs` from the folder above the project.
+async function bootServer(t, projectDir, env = {}, { fromParent = false } = {}) {
+  const childEnv = { ...process.env, PORT: '0' };
+  delete childEnv.HOST;
+  delete childEnv.I2P_DATA_DIR;
+  Object.assign(childEnv, env);
+  const [cwd, entry] = fromParent ? [dirname(projectDir), join(basename(projectDir), 'server.mjs')] : [projectDir, 'server.mjs'];
+  const child = spawn(process.execPath, [entry], { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   const stop = async () => {
     if (child.exitCode !== null) return;
     if (process.platform === 'win32') {
@@ -239,12 +248,105 @@ async function bootServer(t, projectDir) {
   const deadline = Date.now() + 15_000;
   let port = 0;
   while (Date.now() < deadline && !port) {
-    port = Number(/running at http:\/\/127\.0\.0\.1:(\d+)/.exec(bootLog)?.[1]);
+    port = Number(/running at http:\/\/(?:\[[^\]]+\]|[^:/\s]+):(\d+)/.exec(bootLog)?.[1]);
     if (!port) await new Promise((r) => setTimeout(r, 100));
   }
   assert.ok(port, `server never booted; log: ${bootLog}`);
-  return { port, stop };
+  return { port, stop, log: () => bootLog };
 }
+
+// #96: both servers bind loopback unless HOST says otherwise. The default
+// banner stays byte-stable (agents and this suite parse it); a HOST other
+// than a loopback name earns a warning that the app is reachable beyond the
+// machine. The wildcard case binds every interface, so it runs only where
+// that cannot raise a firewall prompt on a developer machine.
+test('servers bind HOST when set and keep the loopback default', async (t) => {
+  for (const template of ['web', 'api']) {
+    await t.test(`${template}: default`, async () => {
+      const projectDir = await scaffold(t, { template });
+      const { port, stop, log } = await bootServer(t, projectDir);
+      try {
+        assert.match(log(), new RegExp(`running at http://127\\.0\\.0\\.1:${port}`));
+        assert.doesNotMatch(log(), /reachable beyond this machine/);
+      } finally {
+        await stop();
+      }
+    });
+    await t.test(`${template}: HOST=localhost`, async () => {
+      const projectDir = await scaffold(t, { template });
+      const { port, stop, log } = await bootServer(t, projectDir, { HOST: 'localhost' });
+      try {
+        assert.match(log(), new RegExp(`running at http://localhost:${port}`));
+        assert.doesNotMatch(log(), /reachable beyond this machine/);
+        // listen('localhost') binds the FIRST address one dns.lookup returns.
+        // Connect to exactly that one: a client that tries the other family
+        // first (fetch, and node:http with autoSelectFamily) can stall on
+        // Windows, which retries a refused connection for seconds.
+        const { address, family } = await lookupHost('localhost');
+        const status = await new Promise((resolve, reject) => {
+          const req = request({ host: address, family, port, path: '/api/health', timeout: 5_000 }, (res) => { res.resume(); resolve(res.statusCode); });
+          req.on('timeout', () => req.destroy(new Error('GET /api/health via localhost timed out')));
+          req.on('error', reject);
+          req.end();
+        });
+        assert.equal(status, 200);
+      } finally {
+        await stop();
+      }
+    });
+    await t.test(`${template}: HOST=0.0.0.0`, { skip: process.platform === 'win32' && 'binding every interface can raise a firewall prompt' }, async () => {
+      const projectDir = await scaffold(t, { template });
+      const { port, stop, log } = await bootServer(t, projectDir, { HOST: '0.0.0.0' });
+      try {
+        assert.match(log(), new RegExp(`running at http://127\\.0\\.0\\.1:${port}`));
+        // bootServer returns on the "running at" line; the network lines and
+        // the warning are later writes that can land in a later chunk (macOS).
+        const warning = /HOST=0\.0\.0\.0: reachable beyond this machine/;
+        for (const until = Date.now() + 5_000; !warning.test(log()) && Date.now() < until;) await new Promise((r) => setTimeout(r, 50));
+        assert.match(log(), warning);
+        const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(5_000) });
+        assert.equal(res.status, 200);
+      } finally {
+        await stop();
+      }
+    });
+  }
+});
+
+// #96: a HOST that cannot be bound (some environments export HOST for
+// unrelated reasons) names the variable instead of a bare resolver error.
+test('a HOST that cannot be bound is named in the startup error', async (t) => {
+  for (const template of ['web', 'api']) {
+    const projectDir = await scaffold(t, { template });
+    const env = { ...process.env, PORT: '0', HOST: 'no-such-host.invalid' };
+    const result = spawnSync(process.execPath, ['server.mjs'], { cwd: projectDir, env, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(result.status, 1, `${template}: ${result.stdout}${result.stderr}`);
+    assert.match(result.stderr, /Cannot listen on HOST=no-such-host\.invalid \((?:ENOTFOUND|EAI_AGAIN)\)/);
+  }
+});
+
+// #96: HOST is for `npm start`. check's tests and boot probe ask 127.0.0.1,
+// so a HOST left in the shell (here an address no machine owns) must not
+// reach them — it would fail the boot, or every server a test starts.
+test('check ignores a HOST meant for npm start', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  const { stdout } = await i2p(['check'], { cwd: projectDir, env: { ...process.env, HOST: '203.0.113.1' } });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+});
+
+// Review of #96 (CodeRabbit): HOST is read only when server.mjs runs as
+// `npm start`. start() called from a test binds loopback, so the generated
+// suites, run directly with a HOST left in the shell, still reach the
+// servers they fetch from 127.0.0.1 (here an address no machine owns).
+test('generated suites run directly ignore a HOST meant for npm start', async (t) => {
+  for (const template of ['web', 'api']) {
+    const projectDir = await scaffold(t, { template, feature: 'auth-local' });
+    const files = (await readdir(join(projectDir, 'tests'))).filter((f) => f.endsWith('.test.mjs')).map((f) => `tests/${f}`);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT' && k !== 'I2P_DATA_DIR'));
+    env.HOST = '203.0.113.1';
+    await run(process.execPath, ['--test', ...files], { cwd: projectDir, env, timeout: 120_000 });
+  }
+});
 
 // #58.1: >10MB bodies used to get a TCP reset (curl exit 56, no status at
 // all) because readRawBody destroyed the socket before any response. The
@@ -392,27 +494,68 @@ test('absent auth-secret is created as one newline-terminated line and leaves no
   }
 });
 
-// Review of Loop F3 (CodeRabbit): the generated tests run in the USER'S
-// project, next to a dev server that may be reading the same files. A test
-// that empties data/.auth-secret and puts it back in `finally` leaves the key
-// empty whenever the run is killed in between — every auth request a 500
-// until someone fixes the file. Generated tests must leave the key alone; the
-// empty-secret regressions above run here, on disposable scaffolds.
-test('auth-local generated tests never rewrite data/.auth-secret', async (t) => {
+// #97: the generated tests run in the USER'S project, next to a dev server
+// that may be serving the same data/. check points every store at a
+// throwaway directory (I2P_DATA_DIR) for its tests and boot, so a run neither
+// creates data/, nor leaves test accounts and jobs in it, nor rewrites the
+// key and stores a running `npm start` is reading.
+test('check never writes the live data/ directory', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
-  const first = await i2p(['check'], { cwd: projectDir });
+  await i2p(['add', 'api-crud', '--resource', 'rooms'], { cwd: projectDir });
+  await i2p(['add', 'worker-jobs'], { cwd: projectDir });
+  const dataDir = join(projectDir, 'data');
+  // A failed check rejects with only "Command failed"; the verdict naming
+  // the failing step is on its stdout.
+  const check = () => i2p(['check'], { cwd: projectDir }).catch((err) => {
+    throw new Error(`check failed:\n${err.stdout ?? ''}${err.stderr ?? ''}`);
+  });
+
+  const first = await check();
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
+  assert.ok(!existsSync(dataDir), 'check created data/ in the project');
+
+  // A demo's live state: a key, an account, a record. A time no run could
+  // produce: if a file is emptied and restored, its mtime moves even though
+  // its bytes come back.
+  await mkdir(dataDir);
+  const live = {
+    '.auth-secret': '11111111-2222-3333-4444-555555555555\n',
+    'users.json': '[]\n',
+    'rooms.json': '[{"id":"live-1","name":"Demo room"}]\n',
+  };
+  const old = new Date('2020-01-01T00:00:00Z');
+  for (const [name, text] of Object.entries(live)) {
+    await writeFile(join(dataDir, name), text);
+    await utimes(join(dataDir, name), old, old);
+  }
+  const second = await check();
+  assert.match(second.stdout, /PASS \(3\/3 passed\)/);
+  assert.deepEqual((await readdir(dataDir)).sort(), Object.keys(live).sort());
+  for (const [name, text] of Object.entries(live)) {
+    assert.equal(await readFile(join(dataDir, name), 'utf8'), text, `data/${name} changed during check`);
+    assert.ok((await stat(join(dataDir, name))).mtimeMs < Date.now() - 24 * 60 * 60_000, `data/${name} was rewritten during check`);
+  }
+});
+
+// Review of Loop F3 (CodeRabbit), kept under #97: check isolates the stores,
+// but a bare `npm test` / `node --test` still runs the generated suite
+// against the live data/. A test that empties data/.auth-secret and puts it
+// back in `finally` leaves the key empty whenever the run is killed in
+// between, so the generated tests must leave the key alone.
+test('auth-local generated tests, run bare, never rewrite data/.auth-secret', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'auth-local' });
+  await mkdir(join(projectDir, 'data'));
   const secretPath = join(projectDir, 'data', '.auth-secret');
-  const created = await readFile(secretPath, 'utf8');
-  assert.match(created, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n$/);
+  const secret = '11111111-2222-3333-4444-555555555555\n';
+  await writeFile(secretPath, secret);
   // A time no run could produce: if the file is emptied and restored, its
   // mtime moves even though its bytes come back.
   const old = new Date('2020-01-01T00:00:00Z');
   await utimes(secretPath, old, old);
-  const second = await i2p(['check'], { cwd: projectDir });
-  assert.match(second.stdout, /PASS \(3\/3 passed\)/);
-  assert.equal(await readFile(secretPath, 'utf8'), created);
-  assert.ok((await stat(secretPath)).mtimeMs < Date.now() - 24 * 60 * 60_000, 'data/.auth-secret was rewritten during check');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT' && k !== 'I2P_DATA_DIR' && k !== 'HOST'));
+  await run(process.execPath, ['--test', join('tests', 'auth.test.mjs')], { cwd: projectDir, env, timeout: 120_000 });
+  assert.equal(await readFile(secretPath, 'utf8'), secret);
+  assert.ok((await stat(secretPath)).mtimeMs < Date.now() - 24 * 60 * 60_000, 'data/.auth-secret was rewritten by the generated tests');
 });
 
 // REGRESSION: login of an unknown username used to skip scrypt, so it answered
@@ -813,6 +956,32 @@ test('verify boots a foreign project that serves only a static root (no /api/hea
   const { stdout } = await i2p(['verify', dir], { cwd: HERE });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
   assert.match(stdout, /GET \/api\/health -> 404, GET \/ -> 200/);
+});
+
+// Review of #97 (CodeRabbit): the throwaway store is for a scaffold's
+// stores. A foreign project keeps the I2P_DATA_DIR its own env configures,
+// for its tests and its boot.
+test('verify leaves a foreign project\'s own I2P_DATA_DIR alone', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'i2p-foreign-data-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configured = join(dir, 'fixtures');
+  await mkdir(join(dir, 'tests'));
+  await writeFile(
+    join(dir, 'server.mjs'),
+    "import { createServer } from 'node:http';\n" +
+      'export function start(port = 0) {\n' +
+      `  if (process.env.I2P_DATA_DIR !== ${JSON.stringify(configured)}) throw new Error('boot saw I2P_DATA_DIR=' + process.env.I2P_DATA_DIR);\n` +
+      '  const server = createServer((req, res) => { res.writeHead(200); res.end("ok"); });\n' +
+      '  return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve({ server, port: server.address().port, close: () => new Promise((r) => server.close(() => r())) })));\n' +
+      '}\n',
+  );
+  await writeFile(
+    join(dir, 'tests', 'env.test.mjs'),
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\n" +
+      `test('configured data dir', () => assert.equal(process.env.I2P_DATA_DIR, ${JSON.stringify(configured)}));\n`,
+  );
+  const { stdout } = await i2p(['verify', dir], { cwd: HERE, env: { ...process.env, I2P_DATA_DIR: configured } });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
 });
 
 // #51: verify (judge mode) must judge projects by their REAL tests — Node's
@@ -2602,7 +2771,9 @@ test('lock meta sidecar never follows a pre-planted symlink on write, read, or r
 
 // Review of H7 (CodeRabbit): when the lock cannot be created at all, add used
 // to run UNLOCKED and could lose marker updates. add now refuses; check/verify
-// only judge, so they warn and still deliver a verdict.
+// only judge, so they warn and still deliver a verdict. The throwaway data
+// directory then falls back to one inside the project — never the live data/
+// — and is removed afterwards.
 test('an uncreatable lock makes add refuse and check warn but still judge', async (t) => {
   const projectDir = await scaffold(t, {});
   const before = await readFile(join(projectDir, '.idea2prototype.json'), 'utf8');
@@ -2615,7 +2786,11 @@ test('an uncreatable lock makes add refuse and check warn but still judge', asyn
   assert.equal(await readFile(join(projectDir, '.idea2prototype.json'), 'utf8'), before);
   const { stdout, stderr } = await i2p(['check'], { cwd: projectDir, env });
   assert.match(stderr, /cannot create the project lock .*running without it/);
+  assert.match(stderr, /cannot create a throwaway data directory .*using one inside the project/);
   assert.match(stdout, /PASS/);
+  const left = await readdir(projectDir);
+  assert.ok(!left.includes('data'), 'check wrote the live data/');
+  assert.deepEqual(left.filter((f) => f.startsWith('.idea2prototype-check-data-')), [], 'check left its throwaway data directory behind');
 });
 
 // Review of H7 (CodeRabbit): two waiters that judged the same dead lock stale
@@ -2824,8 +2999,12 @@ test('add validation rejects cli template', async (t) => {
 // ---------------------------------------------------------------------------
 // doctor: read-only project diagnostics
 // ---------------------------------------------------------------------------
+// A filled spec: the skeleton's Goal and Core flows sections, with content.
+const FILLED_SPEC = '# Prototype spec\n\n## Goal\n<!-- What "done" means. -->\n- A todo list someone can demo\n\n## Core flows\n1. Add a todo and see it listed\n\n## Out of scope\n-\n';
+
 test('doctor on a clean web scaffold exits 0 with all checks present and no warn on stores/lock', async (t) => {
   const projectDir = await scaffold(t, { template: 'web', name: 'My App', idea: 'todo list' });
+  await writeFile(join(projectDir, 'PROTOTYPE.md'), FILLED_SPEC);
   const { stdout } = await i2p(['doctor'], { cwd: projectDir });
   assert.match(stdout, /Idea2Prototype doctor/);
   assert.match(stdout, /node\s+PASS/);
@@ -2926,6 +3105,46 @@ test('doctor dies on a foreign directory without .idea2prototype.json', async (t
     i2p(['doctor'], { cwd: emptyDir }),
     (err) => /not a idea2prototype project/.test(err.stderr),
   );
+});
+
+// #102: a scaffold with --idea has no placeholder, but its Goal and Core
+// flows are still the skeleton's bare "-" / "1." — and a brainstorm2idea
+// handoff of an unfilled brief fills them with "TODO:" lines. Neither is a
+// spec; prose and list items both are.
+test('doctor notes a spec whose Goal or Core flows are still empty', async (t) => {
+  const projectDir = await scaffold(t, { template: 'web', idea: 'todo list' });
+  const skeleton = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(skeleton.stdout, /spec\s+NOTE\s+PROTOTYPE\.md Goal and Core flows are still empty/);
+
+  const specPath = join(projectDir, 'PROTOTYPE.md');
+  await writeFile(specPath, '# Spec\r\n\r\n## Goal\r\n- TODO: Define the primary user problem\r\n\r\n## Core flows\r\nSomeone adds a todo and sees it listed.\r\n');
+  const todo = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(todo.stdout, /spec\s+NOTE\s+PROTOTYPE\.md Goal is still empty/);
+
+  // Review (CodeRabbit): only a "TODO:" placeholder is empty — an item that
+  // starts with the word is content.
+  await writeFile(specPath, '# Spec\n\n## Goal\n- Todo list for shared errands\n\n## Core flows\n1. Add an errand and see it listed\n');
+  const word = await i2p(['doctor', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(word.stdout).checks.find((c) => c.name === 'spec').status, 'pass');
+
+  // Review (CodeRabbit): with both headings, the one named is the one read —
+  // a filled Core flows ahead of an empty Public API is not a filled API.
+  await writeFile(specPath, '# Spec\n\n## Goal\n- Slugify strings\n\n## Core flows\n1. Call slugify\n\n## Public API\n-\n');
+  const both = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(both.stdout, /spec\s+NOTE\s+PROTOTYPE\.md Public API is still empty/);
+
+  await writeFile(specPath, FILLED_SPEC);
+  const filled = await i2p(['doctor', '--json'], { cwd: projectDir });
+  assert.equal(JSON.parse(filled.stdout).checks.find((c) => c.name === 'spec').status, 'pass');
+
+  const library = await scaffold(t, { template: 'library', idea: 'slugify strings' });
+  const lib = await i2p(['doctor'], { cwd: library });
+  assert.match(lib.stdout, /spec\s+NOTE\s+PROTOTYPE\.md Goal and Public API are still empty/);
+
+  // A spec restructured without those sections is the user's: not judged.
+  await writeFile(specPath, '# Spec\n\n## Story\nSomeone keeps a todo list.\n');
+  const restructured = await i2p(['doctor'], { cwd: projectDir });
+  assert.match(restructured.stdout, /spec\s+PASS\s+PROTOTYPE\.md present \(no Goal or Core flows section to judge\)/);
 });
 
 test('doctor reports note on untouched placeholder in PROTOTYPE.md', async (t) => {
@@ -4397,4 +4616,178 @@ test('route contract: a route that awaits stdout drain after a large write still
   );
   const { stdout } = await i2p(['check', '--json'], { cwd: projectDir });
   assert.equal(JSON.parse(stdout).status, 'PASS');
+});
+
+// #100: the web server sends real content types for what a front-end grows
+// into — a browser refuses a module script served as application/octet-stream
+// — and check parses public/*.mjs as the module it always is.
+test('web serves module scripts, fonts and images with real content types; check parses public/*.mjs as a module', async (t) => {
+  const projectDir = await scaffold(t, { template: 'web' });
+  const files = {
+    'lib.mjs': ['export const answer = 42;\n', 'text/javascript; charset=utf-8'],
+    'font.woff2': ['wOF2', 'font/woff2'],
+    'PHOTO.JPG': ['jpg', 'image/jpeg'],
+    'pic.webp': ['webp', 'image/webp'],
+    'app.wasm': ['wasm', 'application/wasm'],
+    'notes.txt': ['hi', 'text/plain; charset=utf-8'],
+    'site.webmanifest': ['{}', 'application/manifest+json; charset=utf-8'],
+    'blob.bin': ['bin', 'application/octet-stream'],
+  };
+  for (const [name, [body]] of Object.entries(files)) await writeFile(join(projectDir, 'public', name), body);
+  const { port, stop } = await bootServer(t, projectDir);
+  for (const [name, [, type]] of Object.entries(files)) {
+    const res = await fetch(`http://127.0.0.1:${port}/${name}`);
+    assert.equal(res.status, 200, name);
+    assert.equal(res.headers.get('content-type'), type, name);
+    await res.arrayBuffer();
+  }
+  await stop();
+
+  // `with` is legal in a sloppy classic script and illegal in any module.
+  await writeFile(join(projectDir, 'public', 'legacy.js'), 'with (Math) { max(1, 2); }\n');
+  const asScript = await i2p(['check'], { cwd: projectDir });
+  assert.match(asScript.stdout, /syntax\s+PASS/);
+  await writeFile(join(projectDir, 'public', 'broken.mjs'), 'with (Math) { max(1, 2); }\n');
+  const asModule = await i2p(['check'], { cwd: projectDir }).then(() => null, (err) => err);
+  assert.ok(asModule, 'check must fail on a public/*.mjs that is not a valid module');
+  assert.match(asModule.stdout, /syntax\s+FAIL/);
+  assert.match(asModule.stdout, /public\/broken\.mjs: does not parse as an ES module/);
+});
+
+// #99: `node my-app/server.mjs` from the parent folder (process managers,
+// Dockerfiles, IDE run configs) serves the same routes and pages and writes
+// the same stores as `npm start` — paths are anchored to the project folder.
+test('servers and stores resolve against the project folder, not the working directory', async (t) => {
+  const projectDir = await scaffold(t, { template: 'web' });
+  for (const args of [['api-crud', '--resource', 'rooms'], ['auth-local'], ['worker-jobs'], ['upload']]) {
+    await i2p(['add', ...args], { cwd: projectDir });
+  }
+  const parent = dirname(projectDir);
+  const { port, stop } = await bootServer(t, projectDir, {}, { fromParent: true });
+  const base = `http://127.0.0.1:${port}`;
+  const page = await fetch(`${base}/`);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-type'), /text\/html/);
+  await page.text();
+  const json = { 'content-type': 'application/json' };
+  const room = await fetch(`${base}/api/rooms`, { method: 'POST', headers: json, body: JSON.stringify({ name: 'r1' }) });
+  assert.equal(room.status, 201);
+  await room.json();
+  const user = await fetch(`${base}/api/auth/register`, { method: 'POST', headers: json, body: JSON.stringify({ username: 'parent-run', password: 'correct horse battery' }) });
+  assert.equal(user.status, 201);
+  await user.json();
+  // login signs a session, which creates the HMAC key (.auth-secret)
+  const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: json, body: JSON.stringify({ username: 'parent-run', password: 'correct horse battery' }) });
+  assert.equal(login.status, 200);
+  await login.json();
+  const job = await fetch(`${base}/api/jobs`, { method: 'POST', headers: json, body: JSON.stringify({ type: 'echo' }) });
+  assert.equal(job.status, 202);
+  await job.json();
+  const form = new FormData();
+  form.append('file', new Blob(['from the parent folder'], { type: 'text/plain' }), 'note.txt');
+  const up = await fetch(`${base}/api/uploads`, { method: 'POST', body: form });
+  assert.equal(up.status, 201);
+  const { url } = await up.json();
+  const back = await fetch(`${base}${url}`);
+  assert.equal(await back.text(), 'from the parent folder');
+  await stop();
+
+  for (const store of ['rooms.json', 'users.json', 'jobs.json', '.auth-secret']) {
+    assert.ok(existsSync(join(projectDir, 'data', store)), `data/${store} must land in the project folder`);
+  }
+  assert.ok(existsSync(join(projectDir, 'uploads', basename(url))), 'the upload must land in the project uploads/');
+  assert.deepEqual(readdirSync(parent), ['app'], 'nothing may be written beside the project');
+
+  const api = await scaffold(t, { template: 'api', feature: 'api-crud', resource: 'notes' });
+  const apiRun = await bootServer(t, api, {}, { fromParent: true });
+  const note = await fetch(`http://127.0.0.1:${apiRun.port}/api/notes`, { method: 'POST', headers: json, body: JSON.stringify({ text: 'n' }) });
+  assert.equal(note.status, 201);
+  await note.json();
+  await apiRun.stop();
+  assert.ok(existsSync(join(api, 'data', 'notes.json')));
+  assert.deepEqual(readdirSync(dirname(api)), ['app']);
+});
+
+// #98: `npm start` on the worker template used to empty data/jobs.json first.
+// Queued jobs from an earlier run are now processed and finished ones kept;
+// the demo jobs go only into an empty queue, and --reset still starts over.
+test('worker npm start keeps the jobs an earlier run left in data/jobs.json', async (t) => {
+  const projectDir = await scaffold(t, { template: 'worker' });
+  const store = join(projectDir, 'data', 'jobs.json');
+  const job = (id, type, status, attempts) => ({ id, type, payload: { from: 'earlier run' }, status, attempts, result: null, error: status === 'failed' ? 'boom' : null, createdAt: '2026-01-01T00:00:00.000Z', finishedAt: status === 'failed' ? '2026-01-01T00:00:01.000Z' : null });
+  await mkdir(join(projectDir, 'data'));
+  await writeFile(store, JSON.stringify([job('kept-queued', 'echo', 'queued', 0), job('kept-failed', 'fail', 'failed', 3)]));
+  const env = { ...process.env };
+  delete env.I2P_DATA_DIR;
+  // From the parent folder too (#99): the store is the project's data/.
+  const runWorker = (...args) => spawnSync(process.execPath, [join('app', 'worker.mjs'), ...args], { cwd: dirname(projectDir), env, encoding: 'utf8', timeout: 30_000 });
+
+  const first = runWorker();
+  assert.equal(first.status, 0, first.stderr);
+  let jobs = JSON.parse(await readFile(store, 'utf8'));
+  assert.deepEqual(jobs.map((j) => [j.id, j.status]), [['kept-queued', 'done'], ['kept-failed', 'failed']]);
+  assert.deepEqual(jobs[0].result, { echoed: { from: 'earlier run' } });
+  assert.match(first.stdout, /2 jobs in /);
+
+  await rm(store);
+  const fresh = runWorker();
+  assert.equal(fresh.status, 0, fresh.stderr);
+  jobs = JSON.parse(await readFile(store, 'utf8'));
+  assert.deepEqual(jobs.map((j) => [j.type, j.status]), [['echo', 'done'], ['delay', 'done']]);
+
+  const again = runWorker();
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(JSON.parse(await readFile(store, 'utf8')).length, 2, 'a non-empty queue gets no more demo jobs');
+
+  await writeFile(store, JSON.stringify([job('old', 'echo', 'queued', 0)]));
+  const reset = runWorker('--reset');
+  assert.equal(reset.status, 0, reset.stderr);
+  jobs = JSON.parse(await readFile(store, 'utf8'));
+  assert.ok(!jobs.some((j) => j.id === 'old'), '--reset empties the queue');
+  assert.deepEqual(jobs.map((j) => j.type), ['echo', 'delay']);
+  assert.deepEqual(readdirSync(dirname(projectDir)), ['app']);
+});
+
+// #104: only a development checkout of this repo pins its engine path. A
+// plugin install (even one cloned with its .git), a downloaded copy and an
+// npm install pin registry coordinates, so a teammate or CI can run
+// `npm run check`. --pin overrides the guess either way.
+test('new pins the registry outside a development checkout, and --pin overrides', async (t) => {
+  const PKG = '@ahmed-3m/idea2prototype';
+  const version = JSON.parse(await readFile(join(HERE, '..', 'package.json'), 'utf8')).version;
+  const root = await mkdtemp(join(tmpdir(), 'i2p-pin-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const install = async (repoRoot, { git }) => {
+    await cp(join(HERE, '..', 'skills', 'idea2prototype'), join(repoRoot, 'skills', 'idea2prototype'), { recursive: true });
+    if (git) await mkdir(join(repoRoot, '.git'), { recursive: true });
+    return join(repoRoot, 'skills', 'idea2prototype', 'scripts', 'idea2prototype.mjs');
+  };
+  const scaffoldWith = async (engine, name, extra = []) => {
+    const { stdout } = await run(process.execPath, [engine, 'new', name, '--template', 'cli', ...extra], { cwd: root, timeout: 60_000 });
+    return { check: JSON.parse(await readFile(join(root, name, 'package.json'), 'utf8')).scripts.check, stdout };
+  };
+  const npx = `npx -y ${PKG}@${version} check`;
+
+  const plugin = await install(join(root, 'home', '.claude', 'plugins', 'cache', 'ahmed-3m', 'idea2prototype', version), { git: true });
+  const fromPlugin = await scaffoldWith(plugin, 'from-plugin');
+  assert.equal(fromPlugin.check, npx);
+  assert.match(fromPlugin.stdout, /via npx; --pin path for offline use/);
+
+  const download = await install(join(root, 'download'), { git: false });
+  assert.equal((await scaffoldWith(download, 'from-download')).check, npx);
+
+  const clone = await install(join(root, 'clone'), { git: true });
+  // Node runs the entry script by its real path: on macOS the temp dir is
+  // a symlink (/var -> /private/var), so compare against the realpath.
+  const fromClone = await scaffoldWith(clone, 'from-clone');
+  assert.equal(fromClone.check, `node "${realpathSync(clone)}" check`);
+  assert.doesNotMatch(fromClone.stdout, /via npx/);
+
+  assert.equal((await scaffoldWith(plugin, 'pinned-path', ['--pin', 'path'])).check, `node "${realpathSync(plugin)}" check`);
+  assert.equal((await scaffoldWith(clone, 'pinned-npx', ['--pin=npx'])).check, npx);
+
+  const bad = await run(process.execPath, [clone, 'new', 'bad-pin', '--pin', 'git'], { cwd: root }).then(() => null, (err) => err);
+  assert.ok(bad, '--pin git must be refused');
+  assert.match(bad.stderr, /invalid --pin value "git"/);
+  assert.ok(!existsSync(join(root, 'bad-pin')), 'a refused --pin creates nothing');
 });

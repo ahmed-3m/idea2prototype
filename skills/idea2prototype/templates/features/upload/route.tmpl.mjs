@@ -3,8 +3,12 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, extname, join, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
-const UPLOAD_DIR = join(process.cwd(), 'uploads');
+// uploads/ sits in the project folder (this file lives in routes/), not in the
+// shell's working directory — `node my-app/server.mjs` from the parent folder
+// must store and serve the same files.
+const UPLOAD_DIR = join(fileURLToPath(new URL('..', import.meta.url)), 'uploads');
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
 // Uploads are served from the app's own origin, so anything a browser would

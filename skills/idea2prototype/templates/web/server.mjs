@@ -3,21 +3,74 @@
 // [status, payload] and the server sends them as JSON.
 import { createServer } from 'node:http';
 import { readFile, readdir, stat } from 'node:fs/promises';
-import { extname, join, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, extname, join, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { networkInterfaces } from 'node:os';
 
-const ROOT = process.cwd();
+// The project folder is where this file lives — not the shell's working
+// directory, so `node my-app/server.mjs` from the parent folder (process
+// managers, Dockerfiles, IDE run configs) still finds routes/ and public/.
+const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(ROOT, 'public');
 const ROUTES_DIR = join(ROOT, 'routes');
 
+// HOST: loopback by default, so only this machine can reach the prototype.
+// HOST=0.0.0.0 npm start opens it to your network (a phone on the same Wi-Fi,
+// a container's port mapping) — anyone who can reach that address can use it.
+// Only `npm start` (this file run directly) reads HOST: start() called from
+// a test binds loopback, so a HOST left in the shell cannot move the server
+// the test fetches from 127.0.0.1.
+const HOST = process.env.HOST || '127.0.0.1';
+const WILDCARD_HOSTS = new Set(['0.0.0.0', '::']);
+
+// Where a person can open the app: loopback for a wildcard bind (the host's
+// own browser), brackets for a literal IPv6 address.
+function urlHost(host) {
+  if (WILDCARD_HOSTS.has(host)) return '127.0.0.1';
+  return host.includes(':') ? `[${host}]` : host;
+}
+
+// Non-internal IPv4 addresses, for the "on your network" lines.
+function lanAddresses() {
+  return Object.values(networkInterfaces())
+    .flat()
+    .filter((a) => a && !a.internal && (a.family === 'IPv4' || a.family === 4))
+    .map((a) => a.address);
+}
+
+// Content types for public/. Browsers refuse a module script (.mjs) served
+// as anything but JavaScript, and many will not render fonts or images sent
+// as application/octet-stream — the fallback for an extension not listed here.
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
   '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.wasm': 'application/wasm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.pdf': 'application/pdf',
 };
 
 // The route contract (AGENTS.md rule 5): an object with a `path` string and
@@ -164,7 +217,7 @@ function sendJson(res, status, payload, headers = {}) {
   res.end(data);
 }
 
-export async function start(requestedPort = Number(process.env.PORT ?? 3000), maxRetries = 10) {
+export async function start(requestedPort = Number(process.env.PORT ?? 3000), maxRetries = 10, host = '127.0.0.1') {
   const apiRoutes = await loadApiRoutes();
 
   const server = createServer(async (req, res) => {
@@ -254,7 +307,7 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
     }
     if (!fileStat.isFile()) return sendJson(res, 404, { error: 'not found' });
     const data = await readFile(full);
-    res.writeHead(200, { 'content-type': MIME[extname(full)] ?? 'application/octet-stream' });
+    res.writeHead(200, { 'content-type': MIME[extname(full).toLowerCase()] ?? 'application/octet-stream' });
     res.end(req.method === 'HEAD' ? undefined : data);
   }
 
@@ -272,7 +325,7 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
       };
       server.once('error', onError);
       server.once('listening', onListening);
-      server.listen(p, '127.0.0.1');
+      server.listen(p, host);
     });
 
   // Port hunting: with no explicit PORT, a busy 3000 falls forward to 3001,
@@ -293,6 +346,9 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
       if (err?.code === 'EADDRINUSE') {
         throw new Error(`Port ${port} is already in use. Run with PORT=<number> npm start, or free port ${port}.`);
       }
+      if (['ENOTFOUND', 'EAI_AGAIN', 'EADDRNOTAVAIL'].includes(err?.code)) {
+        throw new Error(`Cannot listen on HOST=${host} (${err.code}). Unset HOST to serve this machine only, or set HOST=0.0.0.0 to serve your network.`);
+      }
       throw err;
     }
   }
@@ -309,10 +365,16 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
 const isMain = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
 if (isMain) {
   try {
-    const app = await start();
+    const app = await start(undefined, undefined, HOST);
     // Silent hunt by design: when the port fell forward, this URL line is
     // the single signal of where the app actually landed.
-    console.log(`Idea2Prototype app running at http://127.0.0.1:${app.port}`);
+    console.log(`Idea2Prototype app running at http://${urlHost(HOST)}:${app.port}`);
+    if (HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1') {
+      if (WILDCARD_HOSTS.has(HOST)) {
+        for (const addr of lanAddresses()) console.log(`  on your network: http://${addr}:${app.port}`);
+      }
+      console.log(`  HOST=${HOST}: reachable beyond this machine — stop the server when the demo is over`);
+    }
   } catch (err) {
     console.error(String(err?.message ?? err));
     process.exit(1);

@@ -840,8 +840,7 @@ test('F1 four concurrent checks + five re-checks on one stacked project agree (H
 test('F2 concurrent adds on one project: every success is recorded, nothing silently dropped (H11)', { timeout: 600_000 }, async (t) => {
   for (let round = 0; round < n(3); round++) {
     const projectDir = await scaffold(t, 'web');
-    const feats = [['api-crud', 'items'], ['api-crud', 'notes'], 'cors', 'sse', 'rate-limit', 'upload', 'auth-local', 'worker-jobs'];
-    const results = await Promise.all(feats.map((f) => {
+    const results = await Promise.all(ALL_FEATURES.map((f) => {
       const [name, resource] = [f].flat();
       return cli(['add', name, ...(resource ? ['--resource', resource] : [])], { cwd: projectDir }).then((res) => ({ name, resource, res }));
     }));

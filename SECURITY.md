@@ -36,5 +36,8 @@ bugs ship with every scaffold.
   for prototypes; do not run scaled instances against one data dir.
 - `upload` enforces a 5MB cap and path-traversal guards, but performs no
   content-type sniffing or virus scanning.
-- The scaffolds bind to loopback by default; exposing them to a network is
+- The scaffolds bind to loopback by default. `HOST=0.0.0.0` (or any other
+  address) exposes the app — including `auth-local`'s sign-up and every
+  unauthenticated route — to whoever can reach that interface; the server
+  prints a warning when it does. Exposing a scaffold beyond a short demo is
   your responsibility.

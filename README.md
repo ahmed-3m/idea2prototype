@@ -42,7 +42,7 @@ The alternative is letting the agent write the scaffold.
 |---|---|---|
 | What is on disk first | an empty directory | a fresh `web` scaffold, 10 files, and `i2p map` prints 4 lines |
 | What the agent reads back | the server log | four lines, 211 characters |
-| What gets proved | whatever the agent remembered to run | syntax (`node --check` on server code, and every `public/**/*.js` parsed as both ESM and a classic script), the scaffold's own `node:test` suite, and a live HTTP probe of `GET /api/health` and `GET /` |
+| What gets proved | whatever the agent remembered to run | syntax (`node --check` on server code, every `public/**/*.js` parsed as both ESM and a classic script, and every `public/**/*.mjs` as an ES module), the scaffold's own `node:test` suite, and a live HTTP probe of `GET /api/health` and `GET /` |
 
 ## Add a module
 
@@ -64,8 +64,10 @@ The alternative is letting the agent write the scaffold.
 
 - JSON stores are a single-writer in-memory list. Two servers on the same directory clobber each other. A file that fails to parse is quarantined as `data/<name>.json.corrupt-<timestamp>` and is not silently wiped.
 - Logout clears the cookie only. A copied auth token stays valid until it expires.
+- Servers listen on 127.0.0.1. LAN demo: `HOST=0.0.0.0 npm start` listens on every interface and prints the network URLs — anyone on the network can reach the app, so stop it when the demo is over.
+- `check` runs the tests and the boot probe against a throwaway store directory (`I2P_DATA_DIR`), so it never writes the live `data/` a running `npm start` serves.
 - Templates do not compose with each other. Features compose inside one template. `add worker-jobs` is how a web or api app gets the persistent queue.
-- `npm run check` inside a scaffold calls the engine version that created it. A newer engine, run by hand, prints a drift note.
+- `npm run check` inside a scaffold calls the engine version that created it, as `npx -y @ahmed-3m/idea2prototype@<version> check`, so it also runs on a teammate's machine and in CI. Scaffolding with `new --pin path` pins the local engine file instead, for offline use. A newer engine, run by hand, prints a drift note.
 
 </details>
 
@@ -117,7 +119,7 @@ A boot-skip still PASSes; it is not a failed control. Several other small builds
 
 `i2p list` prints the templates and features; `i2p version` prints the engine version.
 
-The syntax step runs `node --check` on server code and parses every `public/**/*.js` as both ESM and a classic script — only code broken in both modes fails. It also checks `routes/*.mjs` against the route contract and names the file (`route contract: routes/x.mjs`).
+The syntax step runs `node --check` on server code and parses every `public/**/*.js` as both ESM and a classic script — only code broken in both modes fails — and every `public/**/*.mjs` as an ES module. It also checks `routes/*.mjs` against the route contract and names the file (`route contract: routes/x.mjs`).
 
 ## Design rules
 

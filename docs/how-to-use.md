@@ -51,7 +51,7 @@ npmjs.org is primary (README.md). **Documented but not executed here** (README.m
 
    Wrappers compose by nesting (`POST: requireAuth(rateLimit({…})(handler))`); the demo routes (`/api/ping`, `/api/cors-ping`, `/api/events`, `/api/jobs`) are yours to delete once real ones exist. On cli/worker/library scaffolds `add` refuses: `auth-local applies to web/api templates (this project: cli)` (live; engine script).
 7. **If FAIL** — fix only what the ≤3 notes name, re-run, max 5 iterations; still failing → report notes + root cause + smallest fix. Never read raw logs. `/proto-check` runs exactly this loop (`commands/proto-check.md`).
-8. **Run it** — web/api: `npm start` → http://127.0.0.1:3000 (live: `/api/health` → `{"status":"ok",…}`). A busy 3000 falls forward to 3001, 3002… and prints the true URL; an explicit busy `PORT` exits cleanly: `Port N is already in use. Run with PORT=<number> npm start, or free port N.` (server.mjs). cli: `node cli.mjs help`; worker: `npm start` (runs `node worker.mjs`); library: `import { createStore, memoAsync } from './index.mjs'`. JSON stores are single-writer — one server process per project dir.
+8. **Run it** — web/api: `npm start` → http://127.0.0.1:3000 (live: `/api/health` → `{"status":"ok",…}`). A busy 3000 falls forward to 3001, 3002… and prints the true URL; an explicit busy `PORT` exits cleanly: `Port N is already in use. Run with PORT=<number> npm start, or free port N.` (server.mjs). LAN demo: `HOST=0.0.0.0 npm start` listens on every interface and prints the network URLs — anyone on the network can reach the app, so stop it when the demo is over. cli: `node cli.mjs help`; worker: `npm start` (runs `node worker.mjs`; it processes the jobs still queued in `data/jobs.json`, seeds two demo jobs into an empty queue, and `npm start -- --reset` starts over); library: `import { createStore, memoAsync } from './index.mjs'`. JSON stores are single-writer — one server process per project dir.
 9. **Done = check PASS + every spec core flow implemented** — report the three verdict lines and the flow checklist, then stop.
 
 ## A worked session (captured live for this guide — `$` prompts, `#` comments, and `exit_code=1` are annotations, not engine output)
@@ -61,7 +61,7 @@ $ i2p new recipe-box --template web --name "Recipe Box" --idea "a recipe box wit
 prototype ready: recipe-box (web template, zero dependencies)
   spec:   recipe-box\PROTOTYPE.md  <- fill Goal + Core flows before coding
   run:    cd recipe-box && npm start
-  verify: cd recipe-box && npm run check
+  verify: cd recipe-box && npm run check   (runs @ahmed-3m/idea2prototype@<version> via npx; --pin path for offline use)
 $ npm run check   # inside recipe-box
 Idea2Prototype check — PASS (3/3 passed)  [D:\...\recipe-box]
   syntax  PASS  3 files parse clean (2 server + 1 frontend)
@@ -102,10 +102,10 @@ Engine output, run in this repo (`… idea2prototype.mjs list` + no-args help), 
 ```text
 templates: api, cli, library, web, worker
 features:  api-crud (web/api), auth-local (web/api), upload (web/api), rate-limit (web/api), cors (web/api), sse (web/api), worker-jobs (web/api), validation (web/api)
-new <dir> [--template …] [--name] [--idea]   scaffold; refuses non-empty dirs
+new <dir> [--template …] [--name] [--idea] [--pin npx|path]   scaffold; refuses non-empty dirs
 add <feature> [options]                      no [dir] — run inside the project; only api-crud takes an option (--resource)
 check [dir] [--json]                         syntax+tests+boot; requires .idea2prototype.json (a scaffolded project)
-doctor [dir] [--json]                        read-only diagnostics: node, marker, engine drift, lock, quarantined stores, check-script pin, .gitignore presence, spec state, routes-vs-manifest, route-exports
+doctor [dir] [--json]                        read-only diagnostics: node, marker, engine drift, lock, quarantined stores, check-script pin, .gitignore presence, spec state (Goal + Core flows filled), routes-vs-manifest, route-exports
 verify [dir] [--json]                        same verdict on ANY Node project (judge mode): no marker, boot ok = HTTP 200–399, an empty dir FAILs
 map [dir] [--json]                           compact repo map: paths + LOC + exports
 list [--json] / version                      what's available / engine version (`--json` emits `{ok, version, templates, features}`)
@@ -127,7 +127,7 @@ Value flags accept both `--flag value` and `--flag=value`, and `--help` or `-h` 
 
 ## Pins, upgrades, OS, network
 
-A scaffold's `npm run check` deliberately pins the engine that built it: checkout/plugin scaffolds pin the absolute engine path (`node "…idea2prototype.mjs" check`), published-install scaffolds pin `npx -y @ahmed-3m/idea2prototype@<version> check` (first run fetches; a cleared cache or new machine re-fetches the same version — README.md). Older scaffolds keep their built behavior; run a newer engine by hand and it only adds the drift note. Update the global CLI with `npm i -g @ahmed-3m/idea2prototype@latest`; plugin update/uninstall is your host's plugin management — no command for it is documented in this repo. OS: Windows/macOS/Linux — CI runs the engine suite on ubuntu/windows/macos × Node 18/22/24 and the stress job on ubuntu/windows (README.md), and the engine suite and worked session ran green on Windows at capture time (the engine itself rejects Windows reserved device names and >200-char dir names on every OS, engine script).
+A scaffold's `npm run check` deliberately pins the engine version that built it: by default `npx -y @ahmed-3m/idea2prototype@<version> check`, which works on any machine and in CI (first run fetches; a cleared cache or new machine re-fetches the same version — README.md). Only a git checkout of this repo pins the absolute engine path (`node "…idea2prototype.mjs" check`). `new --pin path` pins the local engine file instead, for offline use on this machine; `--pin npx` forces the registry pin from a checkout. Older scaffolds keep their built behavior; run a newer engine by hand and it only adds the drift note. Update the global CLI with `npm i -g @ahmed-3m/idea2prototype@latest`; plugin update/uninstall is your host's plugin management — no command for it is documented in this repo. OS: Windows/macOS/Linux — CI runs the engine suite on ubuntu/windows/macos × Node 18/22/24 and the stress job on ubuntu/windows (README.md), and the engine suite and worked session ran green on Windows at capture time (the engine itself rejects Windows reserved device names and >200-char dir names on every OS, engine script).
 
 ---
 
