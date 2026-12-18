@@ -147,8 +147,11 @@ test('every JSON store renames through renameWithRetry', async () => {
   for (const rel of stores) {
     const src = (await readFile(join(ROOT, rel), 'utf8')).replaceAll('\r\n', '\n');
     assert.match(src, /async function renameWithRetry\(/, `${rel}: renameWithRetry missing`);
-    const persist = /function persist\w*\(\) \{[\s\S]*?\n\}/.exec(src)?.[0] ?? '';
-    assert.match(persist, /renameWithRetry\(/, `${rel}: persist() renames without the retry`);
+    const persists = src.match(/function persist\w*\(\) \{[\s\S]*?\n\}/g) ?? [];
+    assert.ok(persists.length > 0, `${rel}: no persist*() function found`);
+    for (const persist of persists) {
+      assert.match(persist, /renameWithRetry\(/, `${rel}: persist*() renames without the retry`);
+    }
   }
 });
 

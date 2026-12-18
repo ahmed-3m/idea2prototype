@@ -212,7 +212,7 @@ test('add auth-local keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /5 tests passed/); // 3 web + 2 auth
+  assert.match(stdout, /7 tests passed/); // 3 web + 4 auth
 });
 
 // Shared helper for the template-behavior tests: boot a scaffold's server as
@@ -435,7 +435,7 @@ test('add auth-local passes check twice in a row (re-check loop)', async (t) => 
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(second.stdout, /5 tests passed/);
+  assert.match(second.stdout, /7 tests passed/);
 });
 
 // HMAC key '' is public. An empty or whitespace-only data/.auth-secret used
@@ -626,7 +626,7 @@ test('stacking multiple features keeps the project green', async (t) => {
   await i2p(['add', 'rate-limit'], { cwd: projectDir });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /14 tests passed/); // 3 web + 2 auth + 3+3 crud + 3 rate-limit
+  assert.match(stdout, /16 tests passed/); // 3 web + 4 auth + 3+3 crud + 3 rate-limit
 });
 
 // Executes the SKILL.md "Composing features" worked example literally:
@@ -699,7 +699,7 @@ test('protected posts: non-object body still 400 with a session', async () => {
 
   const first = await i2p(['check'], { cwd: projectDir });
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(first.stdout, /7 tests passed/); // 3 web + 2 auth + 2 protected posts
+  assert.match(first.stdout, /9 tests passed/); // 3 web + 4 auth + 2 protected posts
   // The unique-username pattern must also survive a re-check (data persists).
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
@@ -4790,4 +4790,109 @@ test('new pins the registry outside a development checkout, and --pin overrides'
   assert.ok(bad, '--pin git must be refused');
   assert.match(bad.stderr, /invalid --pin value "git"/);
   assert.ok(!existsSync(join(root, 'bad-pin')), 'a refused --pin creates nothing');
+});
+
+test('add deploy keeps the web and api projects green and auto-loads .env on start', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'deploy' });
+  const { stdout } = await i2p(['check'], { cwd: projectDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  assert.match(stdout, /5 tests passed/); // 3 web + 2 deploy
+  for (const name of ['Dockerfile', '.dockerignore', '.env.example', 'env.mjs']) {
+    await readFile(join(projectDir, name), 'utf8');
+  }
+
+  // Write a .env with PORT=0 + custom HOST and run server.mjs directly.
+  await writeFile(join(projectDir, '.env'), 'HOST=127.0.0.1\nPORT=0\n');
+  const childEnv = { ...process.env };
+  delete childEnv.PORT;
+  delete childEnv.HOST;
+  const child = spawn(process.execPath, [join(projectDir, 'server.mjs')], {
+    cwd: projectDir,
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  let exited = false;
+  child.on('exit', () => { exited = true; });
+  try {
+    const port = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`server did not boot; got: ${out}`)), 10_000);
+      child.stdout.on('data', (chunk) => {
+        out += chunk;
+        const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+      child.on('error', (err) => { clearTimeout(timer); reject(err); });
+      child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`exited ${code}: ${out}`)); });
+    });
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(5_000) });
+    assert.equal(res.status, 200);
+  } finally {
+    if (!exited) {
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+    }
+  }
+
+  const apiDir = await scaffold(t, { template: 'api', feature: 'deploy' });
+  const apiRes = await i2p(['check'], { cwd: apiDir });
+  assert.match(apiRes.stdout, /PASS \(3\/3 passed\)/);
+  assert.match(apiRes.stdout, /5 tests passed/); // 3 api + 2 deploy
+});
+
+test('add sqlite-store keeps web, api, and worker green (or refuses cleanly on unsupported Node)', async (t) => {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  const supported = (major === 22 && minor >= 13) || (major === 23 && minor >= 4) || major >= 24;
+  if (supported) {
+    for (const template of ['web', 'api', 'worker']) {
+      const projectDir = await scaffold(t, { template });
+      await i2p(['add', 'sqlite-store'], { cwd: projectDir });
+      const { stdout } = await i2p(['check'], { cwd: projectDir });
+      const expected = template === 'worker' ? /PASS \(2\/3 passed\)/ : /PASS \(3\/3 passed\)/;
+      assert.match(stdout, expected, `template=${template}`);
+    }
+  } else {
+    const projectDir = await scaffold(t, {});
+    await assert.rejects(
+      i2p(['add', 'sqlite-store'], { cwd: projectDir }),
+      (err) => /22\.13\+/.test(err.stderr ?? ''),
+    );
+  }
+});
+
+test('add sqlite-store refuses Node 22.5.0 and 23.3.0 because node:sqlite is unflagged in 22.13+ and 23.4+', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--import')) {
+    t.skip('needs node --import (Node >= 18.8)');
+    return;
+  }
+  const projectDir = await scaffold(t, {});
+  for (const ver of ['22.5.0', '23.3.0']) {
+    const preloadPath = join(projectDir, `.mock-node-${ver}.mjs`);
+    await writeFile(
+      preloadPath,
+      `Object.defineProperty(process.versions, 'node', { value: '${ver}', configurable: true });\n`,
+    );
+    await assert.rejects(
+      run(process.execPath, ['--import', pathToFileURL(preloadPath).href, SCRIPT, 'add', 'sqlite-store'], {
+        cwd: projectDir,
+        timeout: 30_000,
+      }),
+      (err) => /22\.13\+/.test(err.stderr ?? '') && /23\.4\+/.test(err.stderr ?? '') && /unflagged/.test(err.stderr ?? ''),
+      `expected refusal for Node ${ver}`,
+    );
+  }
+});
+
+test('add api-crud refuses db and env as reserved resource names', async (t) => {
+  const projectDir = await scaffold(t, {});
+  for (const [resource, owner] of [['db', /sqlite-store/], ['env', /deploy/]]) {
+    await assert.rejects(
+      i2p(['add', 'api-crud', '--resource', resource], { cwd: projectDir }),
+      (err) => /is reserved/.test(err.stderr) && owner.test(err.stderr),
+      `--resource ${resource} must be refused`,
+    );
+  }
 });

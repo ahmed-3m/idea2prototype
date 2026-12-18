@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { start } from '../server.mjs';
+import { setResetNotifier } from '../routes/auth.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json' };
 
@@ -49,14 +50,50 @@ test('auth-local full session flow', async () => {
     const anon = await fetch(`${base}/api/auth/me`);
     assert.equal(anon.status, 401);
 
-    const login = await fetch(`${base}/api/auth/login`, {
-      method: 'POST',
-      headers: JSON_HEADERS,
-      body: JSON.stringify({ username, password: 'correct horse battery' }),
-    });
-    assert.equal(login.status, 200);
-    const cookie = firstCookie(login);
-    assert.match(cookie, /^i2p_session=/);
+    let cookie;
+    const prevSecure = process.env.I2P_COOKIE_SECURE;
+    try {
+      delete process.env.I2P_COOKIE_SECURE;
+
+      const login = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ username, password: 'correct horse battery' }),
+      });
+      assert.equal(login.status, 200);
+      assert.doesNotMatch(login.headers.get('set-cookie') ?? '', /;\s*Secure\b/i);
+      cookie = firstCookie(login);
+      assert.match(cookie, /^i2p_session=/);
+
+      const httpsLogin = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'x-forwarded-proto': 'https' },
+        body: JSON.stringify({ username, password: 'correct horse battery' }),
+      });
+      assert.equal(httpsLogin.status, 200);
+      assert.match(httpsLogin.headers.get('set-cookie') ?? '', /;\s*Secure\b/);
+
+      process.env.I2P_COOKIE_SECURE = '1';
+      const forcedSecure = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ username, password: 'correct horse battery' }),
+      });
+      assert.equal(forcedSecure.status, 200);
+      assert.match(forcedSecure.headers.get('set-cookie') ?? '', /;\s*Secure\b/);
+
+      process.env.I2P_COOKIE_SECURE = '0';
+      const forcedInsecure = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'x-forwarded-proto': 'https' },
+        body: JSON.stringify({ username, password: 'correct horse battery' }),
+      });
+      assert.equal(forcedInsecure.status, 200);
+      assert.doesNotMatch(forcedInsecure.headers.get('set-cookie') ?? '', /;\s*Secure\b/i);
+    } finally {
+      if (prevSecure === undefined) delete process.env.I2P_COOKIE_SECURE;
+      else process.env.I2P_COOKIE_SECURE = prevSecure;
+    }
 
     const me = await fetch(`${base}/api/auth/me`, { headers: { cookie } });
     assert.equal(me.status, 200);
@@ -68,6 +105,9 @@ test('auth-local full session flow', async () => {
     const logout = await fetch(`${base}/api/auth/logout`, { method: 'POST', headers: { cookie } });
     assert.equal(logout.status, 200);
     assert.match(logout.headers.get('set-cookie') ?? '', /Max-Age=0/);
+
+    const replayed = await fetch(`${base}/api/auth/me`, { headers: { cookie } });
+    assert.equal(replayed.status, 401);
   } finally {
     await app.close();
   }
@@ -108,6 +148,109 @@ test('login refuses a non-string password with 401', async () => {
       assert.equal((await res.json()).error, 'invalid credentials');
     }
   } finally {
+    await app.close();
+  }
+});
+
+test('auth-local password change invalidates prior sessions', async () => {
+  const app = await start(0);
+  const base = `http://127.0.0.1:${app.port}`;
+  const username = `carol_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  try {
+    await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'initial password 1' }),
+    });
+    const login = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'initial password 1' }),
+    });
+    const cookie = firstCookie(login);
+
+    const wrongCurrent = await fetch(`${base}/api/auth/password`, {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, cookie },
+      body: JSON.stringify({ currentPassword: 'wrong current pass', newPassword: 'updated password 2' }),
+    });
+    assert.equal(wrongCurrent.status, 401);
+
+    const changed = await fetch(`${base}/api/auth/password`, {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, cookie },
+      body: JSON.stringify({ currentPassword: 'initial password 1', newPassword: 'updated password 2' }),
+    });
+    assert.equal(changed.status, 200);
+    assert.match(changed.headers.get('set-cookie') ?? '', /Max-Age=0/);
+
+    const oldSession = await fetch(`${base}/api/auth/me`, { headers: { cookie } });
+    assert.equal(oldSession.status, 401);
+
+    const relogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'updated password 2' }),
+    });
+    assert.equal(relogin.status, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test('auth-local password reset token flow is single-use', async () => {
+  const app = await start(0);
+  const base = `http://127.0.0.1:${app.port}`;
+  const username = `dave_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  let captured = null;
+  const prevNotifier = setResetNotifier((info) => {
+    captured = info;
+  });
+  try {
+    await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'before reset pass' }),
+    });
+
+    const reqUnknown = await fetch(`${base}/api/auth/reset-request`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username: `unknown_${username}` }),
+    });
+    assert.equal(reqUnknown.status, 200);
+    assert.equal(captured, null);
+
+    const reqKnown = await fetch(`${base}/api/auth/reset-request`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username }),
+    });
+    assert.equal(reqKnown.status, 200);
+    assert.ok(captured && typeof captured.token === 'string' && captured.token.length >= 32);
+
+    const confirm = await fetch(`${base}/api/auth/reset-confirm`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ token: captured.token, newPassword: 'after reset pass' }),
+    });
+    assert.equal(confirm.status, 200);
+
+    const reuse = await fetch(`${base}/api/auth/reset-confirm`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ token: captured.token, newPassword: 'another pass 123' }),
+    });
+    assert.equal(reuse.status, 400);
+
+    const login = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'after reset pass' }),
+    });
+    assert.equal(login.status, 200);
+  } finally {
+    setResetNotifier(prevNotifier);
     await app.close();
   }
 });

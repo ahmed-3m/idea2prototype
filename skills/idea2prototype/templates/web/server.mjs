@@ -2,6 +2,7 @@
 // Route modules in routes/*.mjs export route definitions; handlers return
 // [status, payload] and the server sends them as JSON.
 import { createServer } from 'node:http';
+import { realpathSync } from 'node:fs';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -362,18 +363,54 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
   };
 }
 
-const isMain = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
-if (isMain) {
+function isEntrypoint() {
+  if (!process.argv[1]) return false;
   try {
-    const app = await start(undefined, undefined, HOST);
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isEntrypoint()) {
+  try {
+    let hasEnvLoader = false;
+    try {
+      hasEnvLoader = (await stat(join(ROOT, 'env.mjs'))).isFile();
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (hasEnvLoader) {
+      const { loadEnv } = await import(pathToFileURL(join(ROOT, 'env.mjs')).href);
+      loadEnv();
+    }
+    const listenHost = process.env.HOST || HOST;
+    const app = await start(undefined, undefined, listenHost);
     // Silent hunt by design: when the port fell forward, this URL line is
     // the single signal of where the app actually landed.
-    console.log(`Idea2Prototype app running at http://${urlHost(HOST)}:${app.port}`);
-    if (HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1') {
-      if (WILDCARD_HOSTS.has(HOST)) {
+    console.log(`Idea2Prototype app running at http://${urlHost(listenHost)}:${app.port}`);
+    if (listenHost !== '127.0.0.1' && listenHost !== 'localhost' && listenHost !== '::1') {
+      if (WILDCARD_HOSTS.has(listenHost)) {
         for (const addr of lanAddresses()) console.log(`  on your network: http://${addr}:${app.port}`);
       }
-      console.log(`  HOST=${HOST}: reachable beyond this machine — stop the server when the demo is over`);
+      console.log(`  HOST=${listenHost}: reachable beyond this machine — stop the server when the demo is over`);
+    }
+    let shuttingDown = false;
+    for (const sig of ['SIGTERM', 'SIGINT']) {
+      process.on(sig, () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        app.server.closeIdleConnections?.();
+        const forceTimer = setTimeout(() => {
+          app.server.closeAllConnections?.();
+          process.exit(1);
+        }, 10_000);
+        forceTimer.unref?.();
+        app.server.close((err) => {
+          clearTimeout(forceTimer);
+          process.exit(err ? 1 : 0);
+        });
+      });
     }
   } catch (err) {
     console.error(String(err?.message ?? err));
