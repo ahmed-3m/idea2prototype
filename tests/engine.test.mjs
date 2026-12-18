@@ -4812,11 +4812,13 @@ test('add deploy keeps the web and api projects green and auto-loads .env on sta
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
+  let errOut = '';
   let exited = false;
+  child.stderr.on('data', (chunk) => { errOut += chunk; });
   child.on('exit', () => { exited = true; });
   try {
     const port = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`server did not boot; got: ${out}`)), 10_000);
+      const timer = setTimeout(() => reject(new Error(`server did not boot; got: ${out}\n${errOut}`)), 10_000);
       child.stdout.on('data', (chunk) => {
         out += chunk;
         const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
@@ -4826,7 +4828,7 @@ test('add deploy keeps the web and api projects green and auto-loads .env on sta
         }
       });
       child.on('error', (err) => { clearTimeout(timer); reject(err); });
-      child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`exited ${code}: ${out}`)); });
+      child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`exited ${code}: ${out}\n${errOut}`)); });
     });
     const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(5_000) });
     assert.equal(res.status, 200);

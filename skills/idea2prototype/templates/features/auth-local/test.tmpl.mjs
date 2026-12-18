@@ -52,8 +52,10 @@ test('auth-local full session flow', async () => {
 
     let cookie;
     const prevSecure = process.env.I2P_COOKIE_SECURE;
+    const prevTrustProxy = process.env.I2P_TRUST_PROXY;
     try {
       delete process.env.I2P_COOKIE_SECURE;
+      delete process.env.I2P_TRUST_PROXY;
 
       const login = await fetch(`${base}/api/auth/login`, {
         method: 'POST',
@@ -65,6 +67,16 @@ test('auth-local full session flow', async () => {
       cookie = firstCookie(login);
       assert.match(cookie, /^i2p_session=/);
 
+      // X-Forwarded-Proto is ignored unless I2P_TRUST_PROXY=1 is opted in.
+      const untrustedXfp = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'x-forwarded-proto': 'https' },
+        body: JSON.stringify({ username, password: 'correct horse battery' }),
+      });
+      assert.equal(untrustedXfp.status, 200);
+      assert.doesNotMatch(untrustedXfp.headers.get('set-cookie') ?? '', /;\s*Secure\b/i);
+
+      process.env.I2P_TRUST_PROXY = '1';
       const httpsLogin = await fetch(`${base}/api/auth/login`, {
         method: 'POST',
         headers: { ...JSON_HEADERS, 'x-forwarded-proto': 'https' },
@@ -93,6 +105,8 @@ test('auth-local full session flow', async () => {
     } finally {
       if (prevSecure === undefined) delete process.env.I2P_COOKIE_SECURE;
       else process.env.I2P_COOKIE_SECURE = prevSecure;
+      if (prevTrustProxy === undefined) delete process.env.I2P_TRUST_PROXY;
+      else process.env.I2P_TRUST_PROXY = prevTrustProxy;
     }
 
     const me = await fetch(`${base}/api/auth/me`, { headers: { cookie } });

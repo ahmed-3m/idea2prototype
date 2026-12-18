@@ -284,14 +284,18 @@ function verifyPassword(password, salt, expectedHex) {
 const DUMMY_SALT = '00000000-0000-4000-8000-000000000000';
 const DUMMY_HASH = '00'.repeat(64);
 
-// X-Forwarded-Proto is only trustworthy behind a reverse proxy that strips or
-// overwrites client-supplied headers. Set I2P_COOKIE_SECURE=1 explicitly in
-// HTTPS-only deployments (or 0 for plain-HTTP local development).
+// Direct TLS (req.socket.encrypted) and explicit I2P_COOKIE_SECURE=1|0 always
+// apply. X-Forwarded-Proto is honored ONLY when I2P_TRUST_PROXY=1 is set
+// explicitly behind a reverse proxy that strips/overwrites client headers.
 function isSecureRequest(req) {
   if (process.env.I2P_COOKIE_SECURE === '1') return true;
   if (process.env.I2P_COOKIE_SECURE === '0') return false;
-  const proto = String(req?.headers?.['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
-  return Boolean(req?.socket?.encrypted || proto === 'https');
+  if (req?.socket?.encrypted) return true;
+  if (process.env.I2P_TRUST_PROXY === '1') {
+    const proto = String(req?.headers?.['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+    return proto === 'https';
+  }
+  return false;
 }
 
 // Call getSecret() before makeToken — the token signs with secretCache.
