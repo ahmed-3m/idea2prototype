@@ -5,7 +5,7 @@
 // Commands:
 //   idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."] [--pin npx|path]
 //   idea2prototype add <feature>     api-crud --resource <name> | auth-local | upload | rate-limit
-//                                    | cors | sse | worker-jobs | validation
+//                                    | cors | sse | worker-jobs | validation | sqlite-store | deploy
 //   idea2prototype check [dir] [--json]     syntax + tests + boot, compact verdict
 //   idea2prototype doctor [dir] [--json]    read-only project diagnostics
 //   idea2prototype verify [dir] [--json]    same verdict on ANY Node project
@@ -263,8 +263,8 @@ const FEATURES = {
       'tests/auth.test.mjs': 'test.tmpl.mjs',
     }),
     summary: () => [
-      'routes/auth.mjs   register/login/logout/me — scrypt hashes + HMAC-signed cookies',
-      'tests/auth.test.mjs  full session flow incl. tamper + validation cases',
+      'routes/auth.mjs   register/login/logout/me/password/reset — scrypt, revoked cookies, Secure on HTTPS',
+      'tests/auth.test.mjs  session, logout revocation, HTTPS Secure cookie, password change + reset flows',
       'protect routes: import { requireAuth } from "./auth.mjs"',
     ],
   },
@@ -347,6 +347,35 @@ const FEATURES = {
       'no demo route to delete — routes/*.mjs import "../validation.mjs", root modules "./validation.mjs"',
     ],
   },
+  'sqlite-store': {
+    appliesTo: ['web', 'api', 'worker'],
+    nodeCheck: (major, minor) => (major === 22 && minor >= 13) || (major === 23 && minor >= 4) || major >= 24,
+    minNodeLabel: '22.13+ / 23.4+ / 24+',
+    minNodeReason: 'node:sqlite is unflagged starting in Node 22.13 and 23.4 (23.0–23.3 still require --experimental-sqlite)',
+    files: () => ({
+      'db.mjs': 'db.tmpl.mjs',
+      'tests/db.test.mjs': 'test.tmpl.mjs',
+    }),
+    summary: () => [
+      'db.mjs             openDb() + collection(name) + transaction(fn) on node:sqlite (WAL mode)',
+      'tests/db.test.mjs  CRUD roundtrip, persistence across reopen, and transaction rollback',
+      'import from routes or worker: import { openDb } from "../db.mjs"',
+    ],
+  },
+  deploy: {
+    appliesTo: ['web', 'api'],
+    files: () => ({
+      Dockerfile: 'Dockerfile.tmpl',
+      '.dockerignore': 'dockerignore.tmpl',
+      '.env.example': 'env.example.tmpl',
+      'env.mjs': 'env.tmpl.mjs',
+      'tests/env.test.mjs': 'test.tmpl.mjs',
+    }),
+    summary: () => [
+      'Dockerfile + .dockerignore + .env.example  non-root Node 22 container + /api/health check',
+      'env.mjs + tests/env.test.mjs               zero-dep loadEnv() and requireEnv() helpers',
+    ],
+  },
 };
 
 // api-crud resource names that would collide with another feature's data
@@ -367,6 +396,8 @@ const RESERVED_RESOURCES = new Map([
   ['cors-ping', 'cors owns /api/cors-ping'],
   ['health', 'the server answers /api/health itself'],
   ['validation', 'the validation feature owns validation.mjs and tests/validation.test.mjs'],
+  ['db', 'sqlite-store owns db.mjs and tests/db.test.mjs'],
+  ['env', 'deploy owns env.mjs and tests/env.test.mjs'],
 ]);
 
 async function cmdAdd(rest) {
@@ -390,6 +421,13 @@ async function addFeature(feature, def, opts) {
   }
   if (!def.appliesTo.includes(marker.template)) {
     die(`${feature} applies to ${def.appliesTo.join('/')} templates (this project: ${marker.template})`);
+  }
+  if (def.nodeCheck) {
+    const [curMajor, curMinor] = process.versions.node.split('.').map(Number);
+    if (!def.nodeCheck(curMajor, curMinor)) {
+      const reason = def.minNodeReason ? ` (${def.minNodeReason})` : '';
+      die(`${feature} requires Node ${def.minNodeLabel}${reason}; current runtime is v${process.versions.node}`);
+    }
   }
 
   // Only api-crud reads --resource. Accepting it on any other feature used to
