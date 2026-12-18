@@ -7,8 +7,8 @@
     "Scaffold a verified web prototype for my idea",
     "Add a REST CRUD resource to this project",
     "Run verification check on this prototype",
-    "Scaffold a new web prototype from an idea",
-    "Add auth-local and api-crud resources to this prototype",
-    "Run prototype verification check and report the verdict"
+    "Scaffold a command-line prototype for my idea",
+    "Add local authentication to this prototype",
+    "Add request body validation to this prototype"
   ]
 }
