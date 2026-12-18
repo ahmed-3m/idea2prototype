@@ -2,14 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { start } from '../server.mjs';
+
+const UPLOAD_DIR = fileURLToPath(new URL('../uploads', import.meta.url));
 
 // These tests upload real files into the project's uploads/. Remove what this
 // file created — or every `check` leaves three more files behind.
 async function upload(t, base, form) {
   const res = await fetch(`${base}/api/uploads`, { method: 'POST', body: form });
   const info = await res.json();
-  if (res.status === 201) t.after(() => rm(join('uploads', basename(info.url)), { force: true }));
+  if (res.status === 201) t.after(() => rm(join(UPLOAD_DIR, basename(info.url)), { force: true }));
   return { res, info };
 }
 

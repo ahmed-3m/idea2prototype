@@ -1,11 +1,18 @@
 // Idea2Prototype worker template — zero-dependency persistent job queue (Node >= 18)
 // Jobs are persisted to data/jobs.json; failed jobs retry up to maxAttempts.
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const STORE_PATH = join(process.cwd(), 'data', 'jobs.json');
+// Paths are anchored to this file, not to the shell's working directory:
+// `node my-app/server.mjs` from the parent folder must find the same data/.
+const PROJECT_DIR = dirname(fileURLToPath(import.meta.url)); // this file lives at the project root
+// Stores live in I2P_DATA_DIR when it is set — `check` points it at a
+// throwaway directory so generated tests never touch the live data/ a running
+// `npm start` is using. Unset, it is data/ in the project directory.
+const DATA_DIR = process.env.I2P_DATA_DIR ? resolve(process.env.I2P_DATA_DIR) : join(PROJECT_DIR, 'data');
+const STORE_PATH = join(DATA_DIR, 'jobs.json');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let jobs = null;
@@ -70,7 +77,7 @@ async function renameWithRetry(from, to) {
 let persistChain = Promise.resolve();
 function persist() {
   const write = persistChain.then(async () => {
-    await mkdir(join(process.cwd(), 'data'), { recursive: true });
+    await mkdir(DATA_DIR, { recursive: true });
     const tmp = `${STORE_PATH}.${process.pid}.tmp`;
     await writeFile(tmp, JSON.stringify(jobs, null, 2));
     await renameWithRetry(tmp, STORE_PATH);
@@ -170,14 +177,19 @@ export async function start(options = {}) {
   };
 }
 
+// `npm start` keeps what data/jobs.json already holds: jobs still queued from
+// an earlier run are processed, done and failed ones stay as history. The demo
+// jobs are added only to an empty queue. `npm start -- --reset` starts over.
 const isMain = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
 if (isMain) {
-  await reset();
-  await enqueue('echo', { hello: 'worker' });
-  await enqueue('delay', { ms: 20 });
+  if (process.argv.slice(2).includes('--reset')) await reset();
+  if ((await list()).length === 0) {
+    await enqueue('echo', { hello: 'worker' });
+    await enqueue('delay', { ms: 20 });
+  }
   const run = await start();
   await run.done;
   const final = await list();
-  console.log(`processed ${final.length} jobs:`);
+  console.log(`${final.length} jobs in ${STORE_PATH}:`);
   for (const job of final) console.log(`  ${job.type} -> ${job.status} (attempts: ${job.attempts})`);
 }

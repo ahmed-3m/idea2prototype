@@ -7,10 +7,18 @@
 // the server from closing). Handlers must settle: one that awaits forever
 // stalls the whole queue until the process restarts.
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
-const STORE_PATH = join(process.cwd(), 'data', 'jobs.json');
+// Paths are anchored to this file, not to the shell's working directory:
+// `node my-app/server.mjs` from the parent folder must find the same data/.
+const PROJECT_DIR = dirname(fileURLToPath(import.meta.url)); // this file lives at the project root
+// Stores live in I2P_DATA_DIR when it is set — `check` points it at a
+// throwaway directory so generated tests never touch the live data/ a running
+// `npm start` is using. Unset, it is data/ in the project directory.
+const DATA_DIR = process.env.I2P_DATA_DIR ? resolve(process.env.I2P_DATA_DIR) : join(PROJECT_DIR, 'data');
+const STORE_PATH = join(DATA_DIR, 'jobs.json');
 const MAX_ATTEMPTS = 3;
 
 let jobs = null;
@@ -77,7 +85,7 @@ async function renameWithRetry(from, to) {
 let persistChain = Promise.resolve();
 function persist() {
   const write = persistChain.then(async () => {
-    await mkdir(join(process.cwd(), 'data'), { recursive: true });
+    await mkdir(DATA_DIR, { recursive: true });
     const tmp = `${STORE_PATH}.${process.pid}.tmp`;
     await writeFile(tmp, JSON.stringify(jobs, null, 2));
     await renameWithRetry(tmp, STORE_PATH);
