@@ -217,8 +217,16 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
             }
             return sendJson(res, 400, { error: String(err?.message ?? err) });
           }
-          if ((req.headers['content-type'] ?? '').includes('multipart/form-data')) {
-            ctx.rawBody = raw;
+          // Always expose the exact request bytes — webhook signature checks
+          // (HMAC over the raw body) need them for every content type (#101).
+          ctx.rawBody = raw;
+          const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+          if (contentType.includes('multipart/form-data')) {
+            // multipart stays raw-only: the upload feature parses ctx.rawBody itself.
+          } else if (contentType.includes('application/x-www-form-urlencoded') && raw.length) {
+            // HTML <form method="POST"> bodies. Values arrive as strings, just
+            // like query strings (no type coercion; repeated keys keep the last).
+            ctx.body = Object.fromEntries(new URLSearchParams(raw.toString('utf8')));
           } else if (raw.length) {
             const text = raw.toString('utf8');
             if (jsonTooDeep(text)) return sendJson(res, 400, { error: `JSON body nested too deeply (max ${MAX_JSON_DEPTH} levels)` });
