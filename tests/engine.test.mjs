@@ -966,6 +966,58 @@ test('tests FAIL notes carry the first assertion line and thrown error messages'
   assert.match(thrown, /throws plainly — user not found/);
 });
 
+// #103 review round 1: Node's TAP writer picks the scalar quote character by
+// content — an apostrophe forces "…", both quote kinds force `…` (verified:
+// error: "can't find user", error: `can't "open" file`). The extractor read
+// only the '…' form, so those messages silently dropped the actual error.
+test('tests FAIL notes survive Node\'s double-quoted and backtick TAP scalars', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await writeFile(
+    join(projectDir, 'tests', 'quoted.test.mjs'),
+    [
+      "import { test } from 'node:test';",
+      "test('apostrophe case', () => {",
+      '  throw new Error("can\'t find user");',
+      '});',
+      "test('both quotes case', () => {",
+      '  throw new Error(`can\'t "open" file`);',
+      '});',
+      '',
+    ].join('\n'),
+  );
+  const report = await checkJson(projectDir);
+  const tests = stepNamed(report, 'tests');
+  assert.equal(tests.status, 'fail');
+  const apostrophe = tests.notes.find((n) => n.startsWith('apostrophe case'));
+  assert.ok(apostrophe, `notes: ${JSON.stringify(tests.notes)}`);
+  assert.match(apostrophe, /apostrophe case — can't find user/);
+  const both = tests.notes.find((n) => n.startsWith('both quotes case'));
+  assert.ok(both, `notes: ${JSON.stringify(tests.notes)}`);
+  assert.match(both, /both quotes case — can't "open" file/);
+});
+
+// #103 review round 1: a location long enough to fill the 200-char note cap
+// ate the appended reason entirely (a 215-char path left a location-only
+// note with the SyntaxError gone). The head is clipped so the reason survives.
+test('a location past the note cap still carries the error reason', { timeout: 180_000 }, async (t) => {
+  const base = await mkdtemp(join(tmpdir(), 'i2p-long-'));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  // Deepen with 40-char segments until the file path passes the 200-char note
+  // cap, staying clear of Windows' ~260-char path ceiling.
+  let deep = base;
+  while (join(deep, 'server.mjs').length < 210) {
+    if (join(join(deep, 'd'.repeat(40)), 'server.mjs').length > 245) break;
+    deep = join(deep, 'd'.repeat(40));
+  }
+  assert.ok(join(deep, 'server.mjs').length >= 190, `tmpdir too long to build a deep path (${deep.length})`);
+  await mkdir(deep, { recursive: true });
+  await writeFile(join(deep, 'server.mjs'), 'const broken = ({\n');
+  await writeFile(join(deep, 'package.json'), '{"name":"deep","version":"1.0.0"}');
+  const { stdout } = await i2p(['verify', deep], { cwd: HERE });
+  assert.match(stdout, /syntax\s+FAIL/);
+  assert.match(stdout, /— SyntaxError: Unexpected end of input/);
+});
+
 test('verify judges a foreign (non-scaffolded) project from another cwd', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'i2p-foreign-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -1459,7 +1459,7 @@ async function stepSyntax(projectDir, marker) {
       const text = res.stderr || res.stdout;
       const where = firstMeaningfulLine(text);
       const why = nodeErrorLine(text);
-      failures.push(clipped(why ? `${where} — ${why}` : where));
+      failures.push(clippedWithReason(where, why));
       const rel = relative(projectDir, file).split(sep).join('/');
       const base = /^routes\/([^/]+\.mjs)$/.exec(rel);
       if (base) routeParseFailed.add(base[1]);
@@ -1477,7 +1477,7 @@ async function stepSyntax(projectDir, marker) {
         const rel = relative(projectDir, file).split(sep).join('/');
         const kind = isModule ? 'an ES module' : 'ESM or classic script';
         const why = decisive.why ?? asModule.why;
-        failures.push(clipped(why ? `${rel}: does not parse as ${kind} — ${why}` : `${rel}: does not parse as ${kind}`));
+        failures.push(clippedWithReason(`${rel}: does not parse as ${kind}`, why));
       }
     }
   }
@@ -1738,7 +1738,10 @@ async function stepTests(projectDir, syntaxPassed, runEnv = {}, marker = null) {
   // line, so join the first two non-empty lines (#103). A runner that prints
   // no error field leaves the note at today's name-only form.
   const failWhy = (block) => {
-    const scalar = /^ {2}error: '(.*)'\n/m.exec(block)?.[1];
+    // Node's TAP writer picks the quote character: plain messages arrive as
+    // '…', messages containing an apostrophe as "…", and messages holding
+    // both quote kinds as `…` (verified: "can't find user", `can't "open" file`).
+    const scalar = /^ {2}error: (['"`])(.*)\1\n/m.exec(block)?.[2];
     if (scalar !== undefined) return scalar.trim() || null;
     const lit = /^ {2}error: \|-\n((?: {4}[^\n]*\n)+)/m.exec(block)?.[1];
     if (!lit) return null;
@@ -1822,7 +1825,7 @@ async function stepTests(projectDir, syntaxPassed, runEnv = {}, marker = null) {
       const why = failWhy(block);
       // #103: the note carried only the test's name — the agent had to re-run
       // the suite to see the assertion. Append the error's first line(s).
-      return clipped(why ? `${name} — ${why}` : name);
+      return clippedWithReason(name, why);
     })
     .slice(0, cut ? 2 : 3);
   const runnerError = /^# (Error:.*)$/m.exec(out)?.[1];
@@ -2435,6 +2438,19 @@ function nodeErrorLine(text) {
 // firstMeaningfulLine applies to its own.
 function clipped(text, max = 200) {
   return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
+// A location (or test name) that alone reaches the cap must not eat the error
+// reason it introduces — reserve room for the why, keep a truncated head for
+// context (#103 review finding: a 215-char path left a location-only note
+// with the SyntaxError silently gone).
+function clippedWithReason(head, why, max = 200) {
+  if (!why) return clipped(head, max);
+  const sep = ' — ';
+  if (head.length + sep.length + why.length <= max) return head + sep + why;
+  const headRoom = Math.max(head.length - (head.length + sep.length + why.length - max) - 3, 8);
+  const shortHead = head.length > headRoom ? `${head.slice(0, headRoom - 3)}...` : head;
+  return clipped(shortHead + sep + why, max);
 }
 
 function die(message) {

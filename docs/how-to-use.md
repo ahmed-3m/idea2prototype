@@ -113,7 +113,7 @@ list [--json] / version                      what's available / engine version (
 
 Value flags accept both `--flag value` and `--flag=value`, and `--help` or `-h` after `new`, `add`, `check`, `doctor`, `verify`, `map` or `list` prints the usage.
 
-`check --json` shape (verified): `{"tool","version","scaffoldVersion","project","status","steps":[{"name","status","detail","notes?"}…]}` — failing/skipped steps carry a `notes` array, one actionable line per finding (the same lines the text output prints). A trailing `note  scaffolded by v..., engine v... — generated files may differ` is informational, never a failure.
+`check --json` shape (verified): `{"tool","version","scaffoldVersion","project","status","steps":[{"name","status","detail","notes?"}…]}` — failing/skipped steps **may carry** a `notes` array, one actionable line per finding (the same lines the text output prints; a step skipped for an earlier failure carries none). A trailing `note  scaffolded by v..., engine v... — generated files may differ` is informational, never a failure.
 
 ## Troubleshooting
 
