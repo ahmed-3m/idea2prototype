@@ -2,7 +2,7 @@
 
 **Audience:** you as the human in the loop while an agent drives, or running the commands yourself. Every command is yours to run; the "report … then stop" phrasing is what your agent is told to do (`commands/proto-new.md`, `commands/proto-check.md`).
 
-idea2prototype turns an idea into a running, tested prototype with minimal tokens. One zero-dependency Node script (Node >= 18.17) is the whole engine: `new` scaffolds a deterministic, tested project — web, api, cli, worker, or library — with zero LLM output; `add` generates feature modules (CRUD, auth, uploads, rate-limiting, CORS, SSE, background jobs, request validation) with tests baked in; `check` replaces raw logs with a compact syntax+tests+boot verdict (four lines, ~211 characters; token totals for from-scratch alternatives were not measured; see `README.md` and `skills/idea2prototype/SKILL.md`). The plugin/skill layer adds the workflow doc and two slash commands, `/proto-new` and `/proto-check`.
+idea2prototype turns an idea into a running, tested prototype with minimal tokens. One zero-dependency Node script (Node >= 18.17) is the whole engine: `new` scaffolds a deterministic, tested project — web, api, cli, worker, or library — with zero LLM output; `add` generates feature modules (CRUD, auth, uploads, rate-limiting, CORS, SSE, background jobs, request validation, SQLite storage, deployment) with tests baked in; `check` replaces raw logs with a compact syntax+tests+boot verdict (four lines, ~211 characters; token totals for from-scratch alternatives were not measured; see `README.md` and `skills/idea2prototype/SKILL.md`). The plugin/skill layer adds the workflow doc and two slash commands, `/proto-new` and `/proto-check`.
 
 ## Install
 
@@ -101,7 +101,7 @@ Engine output, run in this repo (`… idea2prototype.mjs list` + no-args help), 
 
 ```text
 templates: api, cli, library, web, worker
-features:  api-crud (web/api), auth-local (web/api), upload (web/api), rate-limit (web/api), cors (web/api), sse (web/api), worker-jobs (web/api), validation (web/api)
+features:  api-crud (web/api), auth-local (web/api), upload (web/api), rate-limit (web/api), cors (web/api), sse (web/api), worker-jobs (web/api), validation (web/api), sqlite-store (web/api/worker), deploy (web/api)
 new <dir> [--template …] [--name] [--idea] [--pin npx|path]   scaffold; refuses non-empty dirs
 add <feature> [options]                      no [dir] — run inside the project; only api-crud takes an option (--resource)
 check [dir] [--json]                         syntax+tests+boot; requires .idea2prototype.json (a scaffolded project)
@@ -131,4 +131,4 @@ A scaffold's `npm run check` deliberately pins the engine version that built it:
 
 ---
 
-Sources — read: README.md; skills/idea2prototype/SKILL.md; commands/proto-new.md, commands/proto-check.md; agents/AGENTS.md; the engine `skills/idea2prototype/scripts/idea2prototype.mjs`; web/worker/api templates + all eight feature templates; the three plugin manifests; root plugin.json; package.json. Verified by running: `node --test tests/engine.test.mjs tests/consistency.test.mjs` (all passing on the current engine); the worked session in a temp dir (scaffold → check PASS → add → reserved-name refusal → check PASS → server + health probe → induced FAIL verdict), temp scaffolds deleted afterward. Not run: the Claude/Cline/`skills`-CLI installs, `verify` against a foreign project, the npm publish path.
+Sources — read: README.md; skills/idea2prototype/SKILL.md; commands/proto-new.md, commands/proto-check.md; agents/AGENTS.md; the engine `skills/idea2prototype/scripts/idea2prototype.mjs`; web/worker/api templates + all ten feature templates; the three plugin manifests; root plugin.json; package.json. Verified by running: `node --test tests/engine.test.mjs tests/consistency.test.mjs` (all passing on the current engine); the worked session in a temp dir (scaffold → check PASS → add → reserved-name refusal → check PASS → server + health probe → induced FAIL verdict), temp scaffolds deleted afterward. Not run: the Claude/Cline/`skills`-CLI installs, `verify` against a foreign project, the npm publish path.

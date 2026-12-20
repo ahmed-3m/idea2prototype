@@ -44,6 +44,21 @@ The alternative is letting the agent write the scaffold.
 | What the agent reads back | the server log | four lines, 211 characters |
 | What gets proved | whatever the agent remembered to run | syntax (`node --check` on server code, every `public/**/*.js` parsed as both ESM and a classic script, and every `public/**/*.mjs` as an ES module), the scaffold's own `node:test` suite, and a live HTTP probe of `GET /api/health` and `GET /` |
 
+## Use cases
+
+| Scenario | Starting point | What it gives you |
+|---|---|---|
+| Post-brainstorm clickable spike | `web` + `api-crud` + `auth-local` + `validation` | A local 1–3 flow demo with accounts, schema checks, and JSON persistence to validate an idea before investing in a full stack. |
+| Async file-processing demo | `web` + `upload` + `worker-jobs` + `sse` | File uploads (5 MB cap), a persistent retrying job queue, and live browser progress over Server-Sent Events — no Redis or broker. |
+| Internal JSON API prototype | `api` + `api-crud` + `validation` + `rate-limit` + `cors` | A contract-tested JSON service with allowlisted CORS, rate limiting, and roundtrip tests to unblock a frontend or integration spike. |
+| Background worker, CLI, or utility spike | `worker`, `cli`, or `library` | A tested job runner, argument-parsed CLI, or pure-ESM module with `node:test` wired from minute one. |
+| Judging any Node prototype | `i2p verify <dir> --json` + `i2p doctor` | Use the verifier without the templates as a deterministic syntax, test, and live-boot gate for agent benchmarks or external Node repos. |
+
+**Not for:**
+- **One-file scripts or micro-CLIs** — the paired benchmarks below show a bare agent is faster without scaffold overhead.
+- **UI-heavy apps or non-Node stacks** — if you already need React/Next.js/TypeScript, Postgres, or Python/Go/Rust, start on that stack directly (or brief with [brainstorm2idea](https://github.com/ahmed-3m/brainstorm2idea) using `--target raw`).
+- **Multi-instance public SaaS out of the box** — `sqlite-store` and JSON stores are single-host, and `auth-local` has no OAuth or built-in email delivery (you wire `setResetNotifier` yourself); good for prototypes and single-server pilots, not multi-region production.
+
 ## Add a module
 
 `i2p add <feature>` drops one module and its tests into the project.
@@ -51,19 +66,21 @@ The alternative is letting the agent write the scaffold.
 | Feature | Mechanism |
 |---|---|
 | `api-crud` | JSON-file CRUD and roundtrip tests. No validation layer. |
-| `auth-local` | `node:crypto` scrypt passwords, HMAC-signed cookies, and `requireAuth`. |
+| `auth-local` | `node:crypto` scrypt passwords, HMAC-signed cookies (`Secure` on HTTPS), logout revocation, password change/reset, and `requireAuth`. |
 | `upload` | a small hand-rolled multipart parser, a fetch-back endpoint, and tests. |
 | `rate-limit` | per-key fixed window: 429, `Retry-After`, and `X-RateLimit-*`. |
 | `cors` | preflight, `access-control-*` headers, and an origin allowlist. |
 | `sse` | `GET /api/events` as `text/event-stream`, with heartbeats. |
 | `worker-jobs` | `data/jobs.json`, 3 attempts, then status `failed`. |
 | `validation` | flat schema validator (`validate`) and handler wrapper (`validated`). |
+| `sqlite-store` | zero-dep `node:sqlite` (Node >= 22.13 / 23.4+ / 24+, unflagged) store with WAL mode, `collection()`, and `transaction()`. |
+| `deploy` | `Dockerfile` (non-root Node 22 + healthcheck), `.dockerignore`, `.env.example`, and zero-dep `env.mjs` loader/validator. |
 
 <details>
 <summary>Prototype limits</summary>
 
-- JSON stores are a single-writer in-memory list. Two servers on the same directory clobber each other. A file that fails to parse is quarantined as `data/<name>.json.corrupt-<timestamp>` and is not silently wiped.
-- Logout clears the cookie only. A copied auth token stays valid until it expires.
+- JSON stores are single-writer in-memory lists; two servers on the same directory clobber each other. A file that fails to parse is quarantined as `data/<name>.json.corrupt-<timestamp>` and is not silently wiped. Use `add sqlite-store` (Node >= 22.13 / 23.4+ / 24+) for transactional SQLite persistence on a single host.
+- `auth-local` revokes logged-out sessions in `data/revoked-sessions.json` and invalidates prior sessions (and reset tokens) on password change, but password resets only log a redacted notice until you pass a delivery function to `setResetNotifier()`.
 - Servers listen on 127.0.0.1. LAN demo: `HOST=0.0.0.0 npm start` listens on every interface and prints the network URLs — anyone on the network can reach the app, so stop it when the demo is over.
 - `check` runs the tests and the boot probe against a throwaway store directory (`I2P_DATA_DIR`), so it never writes the live `data/` a running `npm start` serves.
 - Templates do not compose with each other. Features compose inside one template. `add worker-jobs` is how a web or api app gets the persistent queue.
@@ -111,7 +128,7 @@ A boot-skip still PASSes; it is not a failed control. Several other small builds
 | Command | What it does |
 |---|---|
 | `i2p new <dir> --template web\|api\|cli\|worker\|library` | scaffold a running, tested project (zero dependencies) |
-| `i2p add <feature>` | drop in a feature module with tests: `api-crud`, `auth-local`, `upload`, `rate-limit`, `cors`, `sse`, `worker-jobs`, `validation` |
+| `i2p add <feature>` | drop in a feature module with tests: `api-crud`, `auth-local`, `upload`, `rate-limit`, `cors`, `sse`, `worker-jobs`, `validation`, `sqlite-store`, `deploy` |
 | `i2p check [dir] [--json]` | syntax + tests + boot, the verdict above (also `npm run check` inside projects) |
 | `i2p doctor [dir] [--json]` | read-only project diagnostics (node, marker, engine drift, lock, quarantined stores, check-script pin, .gitignore presence, spec state, routes-vs-manifest, route-exports) |
 | `i2p verify [dir] [--json]` | the same verdict on any Node project — judge mode |
