@@ -573,9 +573,15 @@ export default [
             hasVersion: Object.hasOwn(account, 'credentialVersion'),
             credentialVersion: account.credentialVersion,
           };
+          // Hash first, mutate the shared account only once the hash exists:
+          // assigning salt before scrypt resolves exposed a torn salt+old-hash
+          // pair to any concurrent persistUsers (another account's register or
+          // password change) — a crash in that window would leave a login that
+          // accepts neither password.
           const salt = randomUUID();
+          const hash = await hashPassword(newPassword, salt);
           account.salt = salt;
-          account.hash = await hashPassword(newPassword, salt);
+          account.hash = hash;
           account.passwordChangedAt = Math.max(Date.now(), (prev.passwordChangedAt ?? 0) + 1);
           account.credentialVersion = (prev.credentialVersion ?? 0) + 1;
           try {
@@ -737,9 +743,12 @@ export default [
             hasVersion: Object.hasOwn(account, 'credentialVersion'),
             credentialVersion: account.credentialVersion,
           };
+          // Same ordering as the password change: hash into a local first so
+          // no concurrent persistUsers ever sees a torn salt+old-hash pair.
           const salt = randomUUID();
+          const hash = await hashPassword(newPassword, salt);
           account.salt = salt;
-          account.hash = await hashPassword(newPassword, salt);
+          account.hash = hash;
           account.passwordChangedAt = Math.max(Date.now(), (prev.passwordChangedAt ?? 0) + 1);
           account.credentialVersion = (prev.credentialVersion ?? 0) + 1;
           try {

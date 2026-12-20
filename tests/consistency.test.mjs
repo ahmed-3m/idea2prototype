@@ -49,6 +49,28 @@ test('CHANGELOG has a section for the current version', async () => {
   assert.match(changelog, new RegExp(`^## ${VERSION.replace(/\./g, '\\.')}\\s*$`, 'm'));
 });
 
+// PR #117 review (Codex P2): the password-change and reset-confirm handlers
+// used to assign account.salt BEFORE awaiting scrypt, exposing a torn
+// salt+old-hash pair on the shared account to any concurrent persistUsers
+// (another account's register or password change) — a crash in that window
+// left a login that accepted neither password. The race is timing-dependent,
+// so the pin is the template text every scaffold inherits: hash into a local
+// first, assign both fields together, no await between.
+test('auth-local never mutates the shared account before the new hash resolves', async () => {
+  const src = (await readFile(
+    join(ROOT, 'skills/idea2prototype/templates/features/auth-local/route.tmpl.mjs'),
+    'utf8',
+  )).replaceAll('\r\n', '\n');
+  assert.ok(
+    !/account\.salt = salt;\s*\n\s*account\.hash = await hashPassword/.test(src),
+    'account.salt must not be assigned before the hash resolves — hash into a local first',
+  );
+  const healed = [
+    ...src.matchAll(/const salt = randomUUID\(\);\s*\n\s*const hash = await hashPassword\(\w+, salt\);\s*\n\s*account\.salt = salt;\s*\n\s*account\.hash = hash;/g),
+  ];
+  assert.equal(healed.length, 2, 'both password change and reset-confirm must hash before mutating the account');
+});
+
 test('README status line carries the current version', async () => {
   // v0.9.0 shipped while README still said 0.9.0's predecessor — status drift
   // is now pinned like every other version marker.
