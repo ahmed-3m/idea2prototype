@@ -65,7 +65,7 @@ The alternative is letting the agent write the scaffold.
 
 | Feature | Mechanism |
 |---|---|
-| `api-crud` | JSON-file CRUD and roundtrip tests. No validation layer. |
+| `api-crud` | JSON-file CRUD and roundtrip tests. List pages `?limit=&offset=` (≤ 100) with equality filters; `PUT`/`PATCH` shallow-merge and stamp `updatedAt`; `--ui` (web) adds a wired list view. No validation layer. |
 | `auth-local` | `node:crypto` scrypt passwords, HMAC-signed cookies (`Secure` on HTTPS), logout revocation, password change/reset, and `requireAuth`. |
 | `upload` | a small hand-rolled multipart parser, a fetch-back endpoint, and tests. |
 | `rate-limit` | per-key fixed window: 429, `Retry-After`, and `X-RateLimit-*`. |

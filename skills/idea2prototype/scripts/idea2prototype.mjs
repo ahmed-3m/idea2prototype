@@ -249,10 +249,18 @@ const FEATURES = {
     files: (o) => ({
       [`routes/${o.resource}.mjs`]: 'route.tmpl.mjs',
       [`tests/${o.resource}.test.mjs`]: 'test.tmpl.mjs',
+      // --ui: a minimal list/create/delete view wired to the API (#105).
+      ...(o.ui ? {
+        [`public/${o.resource}.html`]: 'ui.html.tmpl',
+        [`public/${o.resource}-ui.js`]: 'ui-js.tmpl',
+      } : {}),
     }),
     summary: (o) => [
-      `routes/${o.resource}.mjs   GET/POST /api/${o.resource} + GET/PUT/DELETE /api/${o.resource}/:id`,
-      `tests/${o.resource}.test.mjs  CRUD roundtrip + validation`,
+      `routes/${o.resource}.mjs   GET (paginated ?limit=&offset= + equality filters) / POST /api/${o.resource} + GET/PUT/PATCH (shallow merge, updatedAt) /DELETE /api/${o.resource}/:id`,
+      `tests/${o.resource}.test.mjs  CRUD roundtrip + validation + paging/filters + PATCH/updatedAt`,
+      ...(o.ui ? [
+        `public/${o.resource}.html + public/${o.resource}-ui.js   list/create/delete view wired to /api/${o.resource} — browse /${o.resource}.html`,
+      ] : []),
       'compose with auth-local: wrap handlers in requireAuth — and give the tests a session (SKILL.md "Composing features")',
     ],
   },
@@ -409,7 +417,7 @@ const RESERVED_RESOURCES = new Map([
 
 async function cmdAdd(rest) {
   const feature = rest[0]?.startsWith('--') ? undefined : rest[0];
-  const opts = parseFlags(rest.slice(feature ? 1 : 0), ['resource']);
+  const opts = parseFlags(rest.slice(feature ? 1 : 0), ['resource'], ['ui']);
   checkPositionalCount(opts, 0, 'add takes one feature name (add <feature>)');
   const available = Object.keys(FEATURES).join(', ');
   if (!feature) die(`usage: idea2prototype add <feature> — available: ${available}`);
@@ -442,6 +450,11 @@ async function addFeature(feature, def, opts) {
   if (feature !== 'api-crud' && opts.resource !== undefined) {
     die(`--resource applies only to api-crud (e.g. --resource todos) — ${feature} takes no options`);
   }
+  // --ui is api-crud's alone too, and needs the web template: the api
+  // template serves no static files, so a UI there would 404 on arrival.
+  if (feature !== 'api-crud' && opts.ui !== undefined) {
+    die(`--ui applies only to api-crud (e.g. api-crud --resource todos --ui) — ${feature} takes no options`);
+  }
 
   if (feature === 'api-crud') {
     const resource = opts.resource ?? die('--resource <name> is required (e.g. --resource todos)');
@@ -453,6 +466,10 @@ async function addFeature(feature, def, opts) {
     }
     if (RESERVED_RESOURCES.has(resource)) {
       die(`resource name "${resource}" is reserved — ${RESERVED_RESOURCES.get(resource)}; pick another name`);
+    }
+    // The UI is static files — only the web template serves those.
+    if (opts.ui && marker.template !== 'web') {
+      die(`--ui needs the web template (this project: ${marker.template}) — the api template serves no static files`);
     }
     opts.resource = resource;
   }
@@ -1280,11 +1297,14 @@ async function routeContractCheck(projectDir, parseFailed) {
   let names;
   try {
     names = (await readdir(join(projectDir, 'routes'))).filter((f) => f.endsWith('.mjs')).sort();
-  } catch {
-    return { notes: [], files: [] };
+  } catch (err) {
+    // routes/ absent is KNOWABLY empty on web/api — the loader would serve
+    // nothing from it — so fetch warns may fire ([] is a claim, not a guess).
+    // Any other readdir failure is unknown: warns stay silent (null).
+    return { notes: [], files: [], served: err?.code === 'ENOENT' ? [] : null };
   }
   names = names.filter((f) => !parseFailed.has(f));
-  if (!names.length) return { notes: [], files: [] };
+  if (!names.length) return { notes: [], files: [], served: [] };
 
   const marker = `__I2P_ROUTES_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
   const script = `
@@ -1298,6 +1318,7 @@ const record = (fs, note) => {
   writeSync(2, '\\n' + marker + ':FINDING:' + JSON.stringify({ files: fs.map((f) => 'routes/' + f), note }) + '\\n');
 };
 const seen = new Map();
+const served = [];
 for (const file of names) {
   writeSync(2, '\\n' + marker + ':START:' + JSON.stringify(file) + '\\n');
   let mod;
@@ -1375,11 +1396,13 @@ for (const file of names) {
         continue;
       }
       seen.set(key, { file, path: route.path, parts: parts.join('/'), segments: parts });
+      served.push(route.path);
     } catch (err) {
       record([file], 'routes/' + file + ': skipped — ' + String(err?.message ?? err));
     }
   }
 }
+writeSync(2, '\\n' + marker + ':SERVED:' + JSON.stringify(served) + '\\n');
 writeSync(2, '\\n' + marker + ':DONE\\n');
 process.exit(0);
 `;
@@ -1397,6 +1420,7 @@ process.exit(0);
   let lastStarted = null;
   const notes = [];
   const files = [];
+  let served = []; // routes that survive to serve requests (#105 fetch-path warns)
   const seenFiles = new Set();
   const addFile = (label) => {
     if (!seenFiles.has(label)) {
@@ -1414,6 +1438,8 @@ process.exit(0);
         for (const label of f.files ?? []) addFile(label);
         if (f.note) notes.push(f.note);
       } catch {}
+    } else if (line.startsWith(`${marker}:SERVED:`)) {
+      try { served = JSON.parse(line.slice(marker.length + 8)); } catch {}
     } else if (line === `${marker}:DONE`) {
       done = true;
     } else {
@@ -1424,19 +1450,21 @@ process.exit(0);
   const cleanStderr = forwarded.join('\n').trim();
   if (cleanStderr) process.stderr.write(`${cleanStderr}\n`);
 
-  if (done) return { notes, files };
+  if (done) return { notes, files, served };
   const active = lastStarted ? `routes/${lastStarted}` : 'routes/*.mjs';
   addFile(active);
   // Keep the terminal timeout/crash reason inside stepSyntax's 3-note cap even
   // when 3+ earlier routes already emitted findings.
   if (notes.length >= 3) notes.splice(2);
+  // The route scan did not finish — which paths serve is unknown, so the
+  // fetch-path warn must stay silent rather than guess (null, not []).
   if (res.error?.code === 'ETIMEDOUT') {
     notes.push(`${active}: import timed out (combined route imports exceeded 15s)`);
-    return { notes, files };
+    return { notes, files, served: null };
   }
   const reason = res.error ? String(res.error.message ?? res.error) : `exited with status ${res.status ?? res.signal ?? 'unknown'}`;
   notes.push(`${active}: import failed: ${reason}`);
-  return { notes, files };
+  return { notes, files, served: null };
 }
 
 async function stepSyntax(projectDir, marker) {
@@ -1509,11 +1537,24 @@ async function stepSyntax(projectDir, marker) {
   // route contract: a foreign project (no marker) keeps today's syntax step,
   // and so does a template without that loader (cli, worker, library), where
   // a routes/ folder is the project's own.
-  const contract = hasRouteLoader(marker) ? await routeContractCheck(projectDir, routeParseFailed) : { notes: [], files: [] };
+  const contract = hasRouteLoader(marker) ? await routeContractCheck(projectDir, routeParseFailed) : { notes: [], files: [], served: null };
+  // #105: a literal /api/... fetch that no route serves is a WARN on the
+  // passing syntax step — never a fail. !failures.length is a short-circuit:
+  // the fail branch below returns parse failures only and never attaches
+  // fetchWarns. Silent when the route scan could not finish (served === null).
+  const fetchWarns = hasRouteLoader(marker) && !failures.length && contract.served !== null
+    ? await fetchPathWarns(projectDir, frontendFiles, contract.served)
+    : [];
   if (!contract.notes.length) {
     return failures.length
       ? { name: 'syntax', status: 'fail', detail, notes: failures.slice(0, 3), files: total }
-      : { name: 'syntax', status: 'pass', detail, files: total };
+      : {
+          name: 'syntax',
+          status: 'pass',
+          detail,
+          files: total,
+          ...(fetchWarns.length ? { notes: fetchWarns.slice(0, 3) } : {}),
+        };
   }
   if (!failures.length) {
     return {
@@ -1552,6 +1593,46 @@ function parseFailure(source, inputType) {
   return res.status === 0
     ? { clean: true, why: null }
     : { clean: false, why: nodeErrorLine(res.stderr || res.stdout) };
+}
+
+// #105: warn — never fail — when a frontend file fetches a literal /api/...
+// path that no route serves. Only static strings starting /api/ are judged:
+// template literals that interpolate (`/api/x/${id}`), relative and absolute
+// URLs, and non-API fetches are out of scope; a warn is a note on the passing
+// syntax step, so the frontend still works while the agent is told.
+async function fetchPathWarns(projectDir, frontendFiles, served) {
+  const warns = [];
+  const reported = new Set();
+  for (const file of frontendFiles) {
+    if (!file.endsWith('.js') && !file.endsWith('.mjs')) continue;
+    const rel = relative(projectDir, file).split(sep).join('/');
+    const source = await readFile(file, 'utf8');
+    for (const match of source.matchAll(/fetch\(\s*(['"`])([^'"`]+)\1/g)) {
+      const raw = match[2];
+      if (!raw.startsWith('/api/')) continue;
+      if (raw.includes('${')) continue; // interpolated — cannot be resolved statically
+      const path = raw.split(/[?#]/)[0];
+      const dedupeKey = `${rel} ${path}`;
+      if (reported.has(dedupeKey)) continue;
+      if (!pathIsServed(path, served)) {
+        reported.add(dedupeKey);
+        warns.push(`warn: ${rel} fetches "${path}" — no route serves it (fix the path or add the route)`);
+      }
+    }
+  }
+  return warns;
+}
+
+function pathIsServed(path, served) {
+  if (path === '/api/health') return true; // both servers answer it before routes
+  const segments = path.split('/').filter(Boolean);
+  return served.some((routePath) => {
+    const route = routePath.split('/').filter(Boolean);
+    // Mirror of the servers' matchRoute: a ":name" segment matches any one
+    // non-empty segment.
+    return route.length === segments.length
+      && route.every((seg, i) => seg === segments[i] || (seg.startsWith(':') && segments[i] !== ''));
+  });
 }
 
 // Test discovery for judge mode, mirroring `node --test`'s own default
@@ -2127,7 +2208,7 @@ function help() {
   SAY(`idea2prototype ${VERSION} — zero-dependency prototype scaffolds + verification`);
   SAY(``);
   SAY(`  idea2prototype new <dir> [--template web|api|cli|worker|library] [--name "..."] [--idea "..."] [--pin npx|path]`);
-  SAY(`  idea2prototype add <feature> [options]       api-crud --resource <n> | auth-local | upload | rate-limit | cors | sse | worker-jobs | validation`);
+  SAY(`  idea2prototype add <feature> [options]       api-crud --resource <n> [--ui (web: adds a wired view)] | auth-local | upload | rate-limit | cors | sse | worker-jobs | validation`);
   SAY(`  idea2prototype check [dir] [--json]            syntax + tests + boot, compact verdict`);
   SAY(`  idea2prototype doctor [dir] [--json]           read-only project diagnostics`);
   SAY(`  idea2prototype verify [dir] [--json]            same verdict on ANY Node project (judge mode)`);

@@ -95,11 +95,45 @@ function requireObject(body) {
   return null;
 }
 
+// #107: the merge both write methods share — a shallow merge (PATCH
+// semantics): fields the body omits stay, fields it sends replace, id and
+// createdAt are server-owned, and every write stamps updatedAt.
+async function mergeInto(params, body) {
+  const list = await load();
+  const index = list.findIndex((x) => x.id === params.id);
+  if (index === -1) return [404, { error: 'not found' }];
+  list[index] = {
+    ...list[index],
+    ...body,
+    id: list[index].id,
+    createdAt: list[index].createdAt,
+    updatedAt: new Date().toISOString(),
+  };
+  await persist();
+  return [200, list[index]];
+}
+
 export default [
   {
     path: '/api/{{resource}}',
     methods: {
-      GET: async () => [200, await load()],
+      GET: async ({ url }) => {
+        let items = await load();
+        // Equality filters (#107): every query param except limit/offset must
+        // match, compared as strings — ?tag=x, ?done=false, ?seats=2. A filter
+        // on a field no item carries yields an empty page, not everything.
+        for (const [key, value] of url.searchParams) {
+          if (key === 'limit' || key === 'offset') continue;
+          items = items.filter((x) => x != null && typeof x === 'object' && String(x[key]) === value);
+        }
+        // Pagination (#107): absent params keep the full list; a limit is
+        // capped at 100 so one request can never page unbounded data.
+        const limitWanted = Number(url.searchParams.get('limit'));
+        const offsetWanted = Number(url.searchParams.get('offset'));
+        const limit = Number.isFinite(limitWanted) && limitWanted > 0 ? Math.min(Math.trunc(limitWanted), 100) : items.length;
+        const offset = Number.isFinite(offsetWanted) && offsetWanted > 0 ? Math.trunc(offsetWanted) : 0;
+        return [200, items.slice(offset, offset + limit)];
+      },
       POST: async ({ body }) => {
         const bad = requireObject(body);
         if (bad) return bad;
@@ -119,15 +153,17 @@ export default [
         const item = (await load()).find((x) => x.id === params.id);
         return item ? [200, item] : [404, { error: 'not found' }];
       },
+      // PUT and PATCH are the same shallow merge (#107) — documented as such.
+      // If you need replace semantics, replace the whole item explicitly.
       PUT: async ({ params, body }) => {
         const bad = requireObject(body);
         if (bad) return bad;
-        const list = await load();
-        const index = list.findIndex((x) => x.id === params.id);
-        if (index === -1) return [404, { error: 'not found' }];
-        list[index] = { ...list[index], ...body, id: list[index].id, createdAt: list[index].createdAt };
-        await persist();
-        return [200, list[index]];
+        return mergeInto(params, body);
+      },
+      PATCH: async ({ params, body }) => {
+        const bad = requireObject(body);
+        if (bad) return bad;
+        return mergeInto(params, body);
       },
       DELETE: async ({ params }) => {
         const list = await load();

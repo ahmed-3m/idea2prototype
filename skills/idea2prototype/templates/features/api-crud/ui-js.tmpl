@@ -1,0 +1,61 @@
+// UI for /api/{{resource}} — the fetch → render loop with zero dependencies.
+// Keep this file small; adapt the rendered fields and the create payload to
+// your resource. The backend stays the source of truth.
+const statusEl = document.querySelector('#status');
+const form = document.querySelector('#create-form');
+const input = document.querySelector('#create-input');
+const itemsEl = document.querySelector('#items');
+
+async function refresh() {
+  try {
+    // Static path, first page — the fetch-path check can verify it.
+    const res = await fetch('/api/{{resource}}?limit=100');
+    if (!res.ok) throw new Error(`list failed (${res.status})`);
+    render(await res.json());
+    statusEl.textContent = '';
+  } catch (err) {
+    statusEl.textContent = String(err?.message ?? err);
+  }
+}
+
+// One row per item: its own fields as text (id and timestamps last), plus a
+// delete button. Data comes from the server — never from local storage.
+function render(items) {
+  itemsEl.replaceChildren(
+    ...items.map((item) => {
+      const li = document.createElement('li');
+      const fields = Object.keys(item).filter((k) => k !== 'id');
+      li.textContent = fields.map((k) => `${k}: ${String(item[k])}`).join(' · ');
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = 'Delete';
+      // Dynamic path (depends on the row) — the fetch-path check skips
+      // template literals that interpolate.
+      del.addEventListener('click', async () => {
+        await fetch(`/api/{{resource}}/${item.id}`, { method: 'DELETE' });
+        await refresh();
+      });
+      li.append(' ', del);
+      return li;
+    }),
+  );
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const value = input.value.trim();
+  if (!value) return;
+  const res = await fetch('/api/{{resource}}', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title: value }),
+  });
+  if (!res.ok) {
+    statusEl.textContent = `create failed (${res.status})`;
+    return;
+  }
+  input.value = '';
+  await refresh();
+});
+
+refresh();

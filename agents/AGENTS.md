@@ -9,7 +9,7 @@ If starting from a fuzzy or unformed idea, load the `brainstorm2idea` skill and 
 ## Commands
 
 - `npx @ahmed-3m/idea2prototype new <dir> --template web|api|cli|worker|library` — scaffold a running, tested project (zero dependencies)
-- `npx @ahmed-3m/idea2prototype add api-crud --resource <name>` — JSON-file CRUD resource + roundtrip tests
+- `npx @ahmed-3m/idea2prototype add api-crud --resource <name> [--ui]` — JSON-file CRUD resource + roundtrip tests; `--ui` (web) adds `public/<name>.html` + `public/<name>-ui.js`, a list view wired to the API
 - `npx @ahmed-3m/idea2prototype add auth-local` — register/login/logout/me (scrypt + signed cookies) + tests; `requireAuth` protects other routes
 - `npx @ahmed-3m/idea2prototype add upload` — multipart file uploads + fetch-back + tests
 - `npx @ahmed-3m/idea2prototype add rate-limit` — per-key fixed-window limiter (429 + Retry-After headers); `rateLimit()` wraps any handler

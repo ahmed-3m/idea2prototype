@@ -12,5 +12,5 @@ Turn the idea "$ARGUMENTS" into a running, tested prototype using the idea2proto
 4. Scaffold: `node <skill-base>/scripts/idea2prototype.mjs new <slug> --template <t> --name "<Name>" --idea "$ARGUMENTS"` (or `npx @ahmed-3m/idea2prototype new <slug> --template <t> --name "<Name>" --idea "$ARGUMENTS"`).
 5. Fill the generated `PROTOTYPE.md` with the grill answers (derive them now if the questions were skipped): Goal (max 3 bullets), 1–3 core flows, out-of-scope list.
 6. Run `npm run check` inside the project and confirm PASS.
-7. Implement the core flows in the smallest possible edits, running `npm run check` after each change. Use `add api-crud --resource <name>` for anything needing persistence instead of hand-writing CRUD.
+7. Implement the core flows in the smallest possible edits, running `npm run check` after each change. Use `add api-crud --resource <name>` for anything needing persistence instead of hand-writing CRUD (add `--ui` on the web template when a flow needs a starter list/create/delete view).
 8. Finish when check is PASS and every core flow works; report the final verdict lines and the flow checklist. Do not hand-write scaffold files and do not read raw test logs — the check verdict is the only feedback you need.

@@ -36,11 +36,11 @@ npmjs.org is primary (README.md). **Documented but not executed here** (README.m
 3. **Spec first** — fill `PROTOTYPE.md`: Goal (≤3 bullets), 1–3 core flows (these become the done-checklist), out-of-scope; no coding before it exists.
 4. **First check** — `npm run check` inside the project, or `i2p check <dir>` from any cwd (`check` takes one optional `[dir]`, default `.`). A clean scaffold must PASS (the repo's suite enforces it; green on the current engine).
 5. **Implement each core flow** in small edits; loop = edit → `npm run check` → fix. Read only the verdict (header + one line per step), never raw logs. Context first: `i2p map` (paths+LOC+exports). Ownership: `server.mjs`/`package.json` are tool-owned — never recreate; `routes/`+`tests/` are generated once, then yours; `.idea2prototype.json` is the project marker — `new` writes template+version+createdAt, every `add` appends a feature record, `check`/`add` refuse to run without it — if you mangle it, restore valid JSON (else: `.idea2prototype.json is not a valid JSON object`) (engine script).
-6. **Add, don't hand-write.** `add` has **no `[dir]`** — run it inside the project (it resolves files against the cwd, engine script; outside one it dies `not a idea2prototype project (no .idea2prototype.json …)`). Each feature generates route(s) **plus tests** and prints `verify: npm run check` — re-check after every add (live: tests went 3 → 6).
+6. **Add, don't hand-write.** `add` has **no `[dir]`** — run it inside the project (it resolves files against the cwd, engine script; outside one it dies `not a idea2prototype project (no .idea2prototype.json …)`). Each feature generates route(s) **plus tests** and prints `verify: npm run check` — re-check after every add (live: tests went 3 → 8).
 
    | Feature (all web/api only) | Generates | Use it after install |
    |---|---|---|
-   | `add api-crud --resource <n>` | route + CRUD tests | name: lowercase letters, digits, dashes (starts with letter); `--resource` required |
+   | `add api-crud --resource <n> [--ui]` | route + CRUD tests; `--ui` (web only) also writes `public/<n>.html` + `public/<n>-ui.js`, a list/create/delete view wired to `/api/<n>` | name: lowercase letters, digits, dashes (starts with letter); `--resource` required. List pages `?limit=&offset=` (limit ≤ 100) with equality filters (`?tag=x`, string compare); `PUT`/`PATCH` shallow-merge and stamp `updatedAt`; id/`createdAt` stay server-owned |
    | `add auth-local` | routes/auth.mjs + session tests | `import { requireAuth } from './auth.mjs'` → anon gets 401, handler gets `ctx.user`; stateless HMAC tokens — logout clears the cookie only, a copied token works until expiry; shorten TTL / add revocation for anything production-ish (SKILL.md) |
    | `add upload` | routes/uploads.mjs (POST/GET /api/uploads) + tests | files land in `uploads/`, 5 MB cap |
    | `add rate-limit` | routes/ratelimit.mjs + tests | `rateLimit({ max, windowMs, keyFn })` — thresholds are yours; 429 + Retry-After + X-RateLimit-* |
@@ -69,14 +69,14 @@ Idea2Prototype check — PASS (3/3 passed)  [D:\...\recipe-box]
   boot    PASS  GET /api/health -> 200, GET / -> 200 in 42ms
 $ i2p add api-crud --resource recipes
 added api-crud resource "recipes"
-  routes/recipes.mjs   GET/POST /api/recipes + GET/PUT/DELETE /api/recipes/:id
-  tests/recipes.test.mjs  CRUD roundtrip + validation
+  routes/recipes.mjs   GET (paginated ?limit=&offset= + equality filters) / POST /api/recipes + GET/PUT/PATCH (shallow merge, updatedAt) /DELETE /api/recipes/:id
+  tests/recipes.test.mjs  CRUD roundtrip + validation + paging/filters + PATCH/updatedAt
   compose with auth-local: wrap handlers in requireAuth — and give the tests a session (SKILL.md "Composing features")
   verify: npm run check
 $ npm run check
 Idea2Prototype check — PASS (3/3 passed)  [D:\...\recipe-box]
   syntax  PASS  5 files parse clean (4 server + 1 frontend)
-  tests   PASS  6 tests passed (2 files)
+  tests   PASS  8 tests passed (2 files)
   boot    PASS  GET /api/health -> 200, GET / -> 200 in 46ms
 $ i2p add api-crud --resource users
 idea2prototype: resource name "users" is reserved — auth-local stores accounts in data/users.json; pick another name
@@ -103,7 +103,7 @@ Engine output, run in this repo (`… idea2prototype.mjs list` + no-args help), 
 templates: api, cli, library, web, worker
 features:  api-crud (web/api), auth-local (web/api), upload (web/api), rate-limit (web/api), cors (web/api), sse (web/api), worker-jobs (web/api), validation (web/api), sqlite-store (web/api/worker), deploy (web/api)
 new <dir> [--template …] [--name] [--idea] [--pin npx|path]   scaffold; refuses non-empty dirs
-add <feature> [options]                      no [dir] — run inside the project; only api-crud takes an option (--resource)
+add <feature> [options]                      no [dir] — run inside the project; only api-crud takes options (--resource, and --ui on the web template)
 check [dir] [--json]                         syntax+tests+boot; requires .idea2prototype.json (a scaffolded project)
 doctor [dir] [--json]                        read-only diagnostics: node, marker, engine drift, lock, quarantined stores, check-script pin, .gitignore presence, spec state (Goal + Core flows filled), routes-vs-manifest, route-exports
 verify [dir] [--json]                        same verdict on ANY Node project (judge mode): no marker, boot ok = HTTP 200–399, an empty dir FAILs
@@ -124,6 +124,15 @@ Value flags accept both `--flag value` and `--flag=value`, and `--help` or `-h` 
 - **`command not found: i2p`** → not globally installed; use your row in the install→invocation table.
 - **Node too old** → engine needs >= 18.17 (package.json engines); the `skills` CLI additionally >= 22.20.
 - **Tests cut off too soon, or a slow suite in `verify`** → set `I2P_TEST_TIMEOUT_MS` to a whole number of milliseconds from 100 to 2147483647 (default 15000). It is the test budget for `check` and `verify` — of one test on Node 24+, of one test FILE on Node 20.11–20.x and 21.2–23 whose runner applies it to the whole file (on Node < 20.11 and 21.0–21.1 the runner lacks `--test-timeout`, so the knob sets only the whole-run spawn budget and prints a stderr warning when explicitly set) — and the spawn budget scales with it (10s floor, 30-minute ceiling). When the tests step is about to launch the runner, any other value stops the run: `I2P_TEST_TIMEOUT_MS must be a whole number of milliseconds >= 100 (max 2147483647)`.
+
+## Graduating from a prototype
+
+The scaffold is a prototype's skeleton, not a cage. When a prototype earns real traffic, keep what tested it and replace what carries it — no new file:
+
+- **Keep** the generated tests and the `routes/*.mjs` route contract (`{ path, methods }`, handlers returning `[status, payload]`) — they are the regression net; `check` keeps judging them through the swap.
+- **Replace** the store: `load()`/`persist()` in the route module are the whole seam — point them at `add sqlite-store` (`node:sqlite`) or a real database instead of `data/<name>.json`.
+- **Replace** auth when you need more than local accounts: OAuth, real password reset delivery (`setResetNotifier`), a session store beyond the signed cookie — `routes/auth.mjs` is the seam; the `requireAuth` wrapper's contract (`ctx.user` or 401) is what your protected routes depend on.
+- `npm run check` green before and after each swap is the definition of a clean graduation; the JSON store's single-writer limit and `auth-local`'s single-host scope (README.md) are the prompts to leave, not bugs to work around.
 
 ## Pins, upgrades, OS, network
 
