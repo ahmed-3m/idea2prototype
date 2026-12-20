@@ -343,6 +343,7 @@ const FEATURES = {
     summary: () => [
       'validation.mjs   validate(body, schema) check + validated(schema) handler wrapper',
       'tests/validation.test.mjs  schema types + optional fields + unknown-key policy + wrapper cases',
+      'object-form tags: enum / min-max (length, range) / format (email, ISO date) — #108',
       'compose: wrap handlers with requireAuth(rateLimit(...)(validated(schema)(handler)))',
       'no demo route to delete — routes/*.mjs import "../validation.mjs", root modules "./validation.mjs"',
     ],
