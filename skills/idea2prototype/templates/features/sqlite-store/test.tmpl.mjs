@@ -74,7 +74,19 @@ test('sqlite-store transaction commits on success and rolls back on error', asyn
     }, /synchronous/);
     await new Promise((resolve) => setImmediate(resolve));
 
-    assert.deepEqual(items.list().map((x) => x.name), ['committed']);
+    // A `then` getter that throws during the thenable check is a synchronous
+    // error like any other — the store must roll back and stay usable, not
+    // escape with the transaction left open.
+    assert.throws(() => {
+      store.transaction(() => ({ get then() { throw new Error('then getter threw'); } }));
+    }, /then getter threw/);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    store.transaction(() => {
+      items.insert({ name: 'after-getter-throw' });
+    });
+
+    assert.deepEqual(items.list().map((x) => x.name), ['committed', 'after-getter-throw']);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

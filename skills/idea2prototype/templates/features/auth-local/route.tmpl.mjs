@@ -70,7 +70,7 @@ function pruneDurableRevoked(now = Date.now()) {
   }
 }
 
-async function loadJsonList(filePath, label, keepEntry = null, { failOnReadError = false } = {}) {
+async function loadJsonList(filePath, label, keepEntry = null, { failOnReadError = false, failOnCorrupt = false } = {}) {
   let cache = null;
   let raw = null;
   try {
@@ -89,10 +89,19 @@ async function loadJsonList(filePath, label, keepEntry = null, { failOnReadError
     }
   }
   if (raw === null || cache === null || !Array.isArray(cache)) {
-    // A store that exists but is corrupt must never be silently wiped — the
-    // next write would overwrite data that may still be recoverable. Quarantine,
-    // say so loudly, start empty.
     if (raw !== null) {
+      // A revocation store must NOT take the quarantine road: quarantining moves
+      // the file away, the very next load reads ENOENT, and the memoized []
+      // silently re-authorizes every session revoked before the restart. Leave
+      // the corrupt file in place so every load keeps failing (fail closed)
+      // until an operator fixes or deletes it — deleting it is the explicit
+      // decision to accept fresh-install semantics.
+      if (failOnCorrupt) {
+        throw new Error(`${label} at ${filePath} is not a valid JSON list — left in place; fix or delete the file to recover`);
+      }
+      // Any other corrupt store is never silently wiped — the next write would
+      // overwrite data that may still be recoverable. Quarantine, say so
+      // loudly, start empty.
       const quarantine = `${filePath}.corrupt-${Date.now().toString(36)}`;
       try {
         await rename(filePath, quarantine);
@@ -116,9 +125,10 @@ function loadUsers() {
   return usersReady;
 }
 
-// Fail closed on non-ENOENT read errors for revocations: returning [] would
+// Fail closed for revocations on ANY store problem — a read error OR corrupt
+// content (which stays in place, never quarantined): returning [] would
 // silently re-authorize logged-out tokens. Clear memoization on rejection so
-// a later request retries once permissions/disk recover.
+// a later request retries once the operator has fixed or deleted the file.
 function loadRevoked() {
   if (!revokedReady) {
     const now = Date.now();
@@ -126,7 +136,7 @@ function loadRevoked() {
       REVOKED_FILE,
       'revoked sessions store',
       (r) => r && typeof r.jti === 'string' && typeof r.exp === 'number' && r.exp >= now,
-      { failOnReadError: true },
+      { failOnReadError: true, failOnCorrupt: true },
     )
       .then((list) => {
         for (const entry of list) {
@@ -142,6 +152,13 @@ function loadRevoked() {
   return revokedReady;
 }
 
+// Transient read errors (the Windows EPERM/EACCES/EBUSY class renameWithRetry
+// exists for) must not be swallowed into a memoized []: once access recovers,
+// the next reset-request would persist that empty list plus one token over a
+// file that still holds other accounts' live links. Fail the request instead;
+// the rejection is not memoized, so the load retries next request. Corrupt
+// content keeps the users-store policy — quarantine and start empty — because
+// tokens are re-requestable and the quarantine copy keeps them recoverable.
 function loadResetTokens() {
   if (!resetReady) {
     const now = Date.now();
@@ -149,7 +166,11 @@ function loadResetTokens() {
       RESET_FILE,
       'reset tokens store',
       (r) => r && typeof r.username === 'string' && typeof r.tokenHash === 'string' && typeof r.exp === 'number' && r.exp >= now,
-    );
+      { failOnReadError: true },
+    ).catch((err) => {
+      resetReady = null;
+      throw err;
+    });
   }
   return resetReady;
 }

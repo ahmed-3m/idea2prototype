@@ -1,7 +1,8 @@
 // Idea2Prototype feature: sqlite-store — zero-dependency SQLite store using
 // Node's built-in node:sqlite (Node 22.13+ / 23.4+ / 24+, unflagged) with WAL mode and transactions.
-// Usage in routes or jobs:
-//   import { openDb } from '../db.mjs';
+// Usage — from routes/ modules:            import { openDb } from '../db.mjs';
+//          from the project root (worker.mjs,
+//          jobs.mjs):                        import { openDb } from './db.mjs';
 //   const store = openDb();
 //   const items = store.collection('items');
 import { DatabaseSync } from 'node:sqlite';
@@ -90,21 +91,24 @@ export function openDb(dbPath = defaultDbPath()) {
     let result;
     try {
       result = fn();
+      // The thenable check lives INSIDE the protected block: a callback can
+      // return an object whose `then` getter throws (or a Proxy that revokes)
+      // — that must roll back like any other synchronous error. Outside the
+      // try it would escape with the transaction left open, and every later
+      // transaction() would fail with "cannot start a transaction within a
+      // transaction".
+      if (result && typeof result.then === 'function') {
+        // Consume rejection so throwing TypeError below never leaves an unhandled rejection.
+        try {
+          result.then(() => {}, () => {});
+        } catch {}
+        throw new TypeError('transaction callback must be synchronous (node:sqlite DatabaseSync does not support async transactions)');
+      }
     } catch (err) {
       try {
         db.exec('ROLLBACK');
       } catch {}
       throw err;
-    }
-    if (result && typeof result.then === 'function') {
-      // Consume rejection so throwing TypeError below never leaves an unhandled rejection.
-      try {
-        result.then(() => {}, () => {});
-      } catch {}
-      try {
-        db.exec('ROLLBACK');
-      } catch {}
-      throw new TypeError('transaction callback must be synchronous (node:sqlite DatabaseSync does not support async transactions)');
     }
     try {
       db.exec('COMMIT');

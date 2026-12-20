@@ -359,7 +359,7 @@ const FEATURES = {
     summary: () => [
       'db.mjs             openDb() + collection(name) + transaction(fn) on node:sqlite (WAL mode)',
       'tests/db.test.mjs  CRUD roundtrip, persistence across reopen, and transaction rollback',
-      'import from routes or worker: import { openDb } from "../db.mjs"',
+      'import from routes/: "../db.mjs" — from the project root (worker.mjs, jobs.mjs): "./db.mjs"',
     ],
   },
   deploy: {
@@ -374,6 +374,7 @@ const FEATURES = {
     summary: () => [
       'Dockerfile + .dockerignore + .env.example  non-root Node 22 container + /api/health check',
       'env.mjs + tests/env.test.mjs               zero-dep loadEnv() and requireEnv() helpers',
+      'note: server.mjs auto-loads .env only on scaffolds from this engine version — on an older scaffold import env.mjs in server.mjs yourself',
     ],
   },
 };
