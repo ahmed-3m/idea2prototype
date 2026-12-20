@@ -70,7 +70,7 @@ function pruneDurableRevoked(now = Date.now()) {
   }
 }
 
-async function loadJsonList(filePath, label, keepEntry = null, { failOnReadError = false, failOnCorrupt = false } = {}) {
+async function loadJsonList(filePath, label, keepEntry = null, { failOnReadError = false, failOnCorrupt = false, shapeEntry = null } = {}) {
   let cache = null;
   let raw = null;
   try {
@@ -112,6 +112,16 @@ async function loadJsonList(filePath, label, keepEntry = null, { failOnReadError
     }
     cache = [];
   }
+  if (shapeEntry) {
+    for (let i = cache.length - 1; i >= 0; i--) {
+      if (!shapeEntry(cache[i])) {
+        // Same doctrine as a corrupt file: a malformed ENTRY in the revocation
+        // list would be silently pruned below and re-authorize that session.
+        // Fail the load instead; the operator fixes or deletes the file.
+        throw new Error(`${label} at ${filePath} holds a malformed entry (index ${i}) — left in place; fix or delete the file to recover`);
+      }
+    }
+  }
   if (keepEntry) {
     for (let i = cache.length - 1; i >= 0; i--) {
       if (!keepEntry(cache[i])) cache.splice(i, 1);
@@ -136,7 +146,11 @@ function loadRevoked() {
       REVOKED_FILE,
       'revoked sessions store',
       (r) => r && typeof r.jti === 'string' && typeof r.exp === 'number' && r.exp >= now,
-      { failOnReadError: true, failOnCorrupt: true },
+      {
+        failOnReadError: true,
+        failOnCorrupt: true,
+        shapeEntry: (r) => r && typeof r.jti === 'string' && typeof r.exp === 'number',
+      },
     )
       .then((list) => {
         for (const entry of list) {
@@ -517,16 +531,20 @@ export default [
             throw err;
           }
           // Best-effort cleanup: prior reset tokens are already invalidated by
-          // the incremented credentialVersion persisted above.
-          const tokens = pruneExpired(await loadResetTokens());
-          let cleared = false;
-          for (let i = tokens.length - 1; i >= 0; i--) {
-            if (tokens[i].username === account.username) {
-              tokens.splice(i, 1);
-              cleared = true;
+          // the incremented credentialVersion persisted above — and the
+          // reset-store loader fails closed on read errors, so even a failing
+          // READ here must not 500 an already-successful password change.
+          try {
+            const tokens = pruneExpired(await loadResetTokens());
+            let cleared = false;
+            for (let i = tokens.length - 1; i >= 0; i--) {
+              if (tokens[i].username === account.username) {
+                tokens.splice(i, 1);
+                cleared = true;
+              }
             }
-          }
-          if (cleared) await persistResetTokens().catch(() => {});
+            if (cleared) await persistResetTokens();
+          } catch {}
           return [200, { ok: true }, { 'set-cookie': clearedCookie(req) }];
         });
       }),

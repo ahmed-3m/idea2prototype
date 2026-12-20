@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { start } from '../server.mjs';
@@ -369,6 +369,59 @@ test('auth-local revocation store fails closed while corrupt and recovers withou
     writeFileSync(storePath, good);
     const [meStatus] = await handler(second, '/api/auth/me', 'GET')({ req: reqWith(cookie) });
     assert.equal(meStatus, 401);
+
+    // A malformed ENTRY (a hand-edited jti/exp) follows the same fail-closed
+    // doctrine as corrupt file content: the loader must reject instead of
+    // silently pruning the entry, which would re-authorize that session.
+    writeFileSync(storePath, '[{"jti": 123, "exp": "soon"}]');
+    const third = await freshAuth();
+    await assert.rejects(handler(third, '/api/auth/me', 'GET')({ req: reqWith(cookie) }), /malformed entry/);
+    // In-place fix on the same instance: the load retries, the revocation applies.
+    writeFileSync(storePath, good);
+    const [meStatus2] = await handler(third, '/api/auth/me', 'GET')({ req: reqWith(cookie) });
+    assert.equal(meStatus2, 401);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
+    else process.env.I2P_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auth-local password change stays 200 when the reset store is unreadable mid-cleanup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'i2p-auth-cleanup-'));
+  const prevDataDir = process.env.I2P_DATA_DIR;
+  process.env.I2P_DATA_DIR = dir;
+  try {
+    // The token cleanup after a successful password change is best-effort:
+    // the incremented credentialVersion already invalidates old links, so a
+    // failing reset-store READ (a directory in the file's place gives EISDIR,
+    // a non-ENOENT error the strict loader propagates) must not 500 the
+    // already-successful change.
+    const auth = await freshAuth();
+    const username = `hank_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const [regStatus] = await handler(auth, '/api/auth/register', 'POST')({ body: { username, password: 'cleanup story 1' } });
+    assert.equal(regStatus, 201);
+    const [loginStatus, , loginHeaders] = await handler(auth, '/api/auth/login', 'POST')({
+      body: { username, password: 'cleanup story 1' },
+      req: reqWith(),
+    });
+    assert.equal(loginStatus, 200);
+    const cookie = loginHeaders['set-cookie'].split(';')[0];
+
+    mkdirSync(join(dir, 'reset-tokens.json'));
+
+    const [changedStatus] = await handler(auth, '/api/auth/password', 'POST')({
+      body: { currentPassword: 'cleanup story 1', newPassword: 'cleanup story 2' },
+      req: reqWith(cookie),
+    });
+    assert.equal(changedStatus, 200);
+
+    // The change itself persisted: the new password logs in.
+    const [reloginStatus] = await handler(auth, '/api/auth/login', 'POST')({
+      body: { username, password: 'cleanup story 2' },
+      req: reqWith(),
+    });
+    assert.equal(reloginStatus, 200);
   } finally {
     if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
     else process.env.I2P_DATA_DIR = prevDataDir;
