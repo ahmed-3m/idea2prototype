@@ -250,6 +250,23 @@ function persistResetTokens() {
   return write;
 }
 
+// Remove one reset token (by hash) from the live store and persist the
+// removal best-effort. Called only where a token must be consumed: a stale
+// generation, or a successful password write whose credentialVersion bump
+// already prevents reuse — a failed removal never re-enables the link.
+async function removeResetToken(tokenHash) {
+  try {
+    const list = pruneExpired(await loadResetTokens());
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].tokenHash === tokenHash) {
+        list.splice(i, 1);
+        await persistResetTokens();
+        return;
+      }
+    }
+  } catch {}
+}
+
 // Same shape as loadUsers(): concurrent first callers share ONE promise.
 // A rejection is not memoized — an empty file, or a read/write error, must
 // be retryable on the next request once the file is fixed (no restart).
@@ -560,26 +577,56 @@ export default [
         const username = typeof body.username === 'string' ? body.username : '';
         if (!username) return [400, { error: 'username is required' }];
         const account = (await loadUsers()).find((u) => u.username === username);
-        // Always perform token generation and store load so unknown usernames
-        // avoid an obvious fast-path. Disk write and notifier still run only
-        // for existing accounts to prevent unauthenticated store bloat; wrap
-        // this endpoint with rateLimit() and async delivery when public-facing.
-        const token = randomBytes(32).toString('hex');
-        const tokenHash = createHash('sha256').update(token).digest('hex');
-        const expiresAt = Date.now() + RESET_TTL_MS;
-        const tokens = pruneExpired(await loadResetTokens());
+        // Acknowledge BEFORE any account-specific work, identically for known
+        // and unknown usernames: a slower response — or a 500 from a failing
+        // store write or notifier — would reveal which usernames exist (and
+        // real delivery is far too slow to hold the request open). The write
+        // and the notifier run after the response; their failures are logged,
+        // never surfaced. Only existing accounts reach the store so
+        // unauthenticated requests cannot bloat it; wrap this endpoint with
+        // rateLimit() when public-facing.
         if (account) {
-          for (let i = tokens.length - 1; i >= 0; i--) {
-            if (tokens[i].username === account.username) tokens.splice(i, 1);
-          }
-          tokens.push({
-            username: account.username,
-            tokenHash,
-            gen: account.credentialVersion ?? 0,
-            exp: expiresAt,
+          setImmediate(() => {
+            withAccountLock(account.username, async () => {
+              const token = randomBytes(32).toString('hex');
+              const expiresAt = Date.now() + RESET_TTL_MS;
+              const tokens = pruneExpired(await loadResetTokens());
+              // Replace this account's previous link in one step; the removal
+              // is only committed to the store once the write below succeeds.
+              const removed = [];
+              for (let i = tokens.length - 1; i >= 0; i--) {
+                if (tokens[i].username === account.username) removed.push(tokens.splice(i, 1)[0]);
+              }
+              const entry = {
+                username: account.username,
+                tokenHash: createHash('sha256').update(token).digest('hex'),
+                gen: account.credentialVersion ?? 0,
+                exp: expiresAt,
+              };
+              tokens.push(entry);
+              try {
+                await persistResetTokens();
+              } catch (err) {
+                // The write failed: disk still holds the previous link(s), so
+                // put them back — otherwise the live store would treat the
+                // old link as dead until a restart re-reads the file. The
+                // undelivered replacement is dropped; re-request it.
+                tokens.splice(tokens.indexOf(entry), 1);
+                for (const prev of removed) tokens.push(prev);
+                console.error(`[auth] could not persist the reset token for ${account.username} (${err?.code ?? err}) — the previous link stays active`);
+                return;
+              }
+              try {
+                await resetNotifier({ username: account.username, token, expiresAt });
+              } catch (err) {
+                // The link IS saved; only its delivery failed. Never fail an
+                // already-acknowledged request for it.
+                console.error(`[auth] reset notifier failed for ${account.username} (${err?.code ?? err}) — the new link is saved but was not delivered`);
+              }
+            }).catch((err) => {
+              console.error(`[auth] reset token delivery failed for ${account.username} (${err?.code ?? err})`);
+            });
           });
-          await persistResetTokens();
-          await resetNotifier({ username: account.username, token, expiresAt });
         }
         // Always answer 200 so reset requests never reveal which usernames exist.
         return [200, { ok: true }];
@@ -605,13 +652,25 @@ export default [
           if (match && idx === -1) idx = i;
         }
         if (idx === -1) return [400, { error: 'invalid or expired reset token' }];
-        // Splice synchronously before any await so concurrent duplicates fail 400.
-        const [matched] = tokens.splice(idx, 1);
+        const matched = tokens[idx];
+        // The token stays in the persisted list until the password write
+        // succeeds: splicing it out early lets a concurrent reset-store write
+        // commit its removal, and a failed password write would then burn the
+        // caller's only link after the next restart. Duplicates are still
+        // safe — they queue on the account lock below, and the generation
+        // check rejects anyone arriving after a successful confirm.
         return withAccountLock(matched.username, async () => {
           const account = (await loadUsers()).find((u) => u.username === matched.username);
           const expectedGen = matched.gen ?? 0;
-          if (!account || (account.credentialVersion ?? 0) !== expectedGen) {
-            await persistResetTokens().catch(() => {});
+          // Decide against the lock-consistent store: the token must still
+          // be present (a newer reset request may have replaced it) and the
+          // account must still be on the generation this link was issued for.
+          const liveTokens = pruneExpired(await loadResetTokens());
+          const stillPresent = liveTokens.some((t) => t.tokenHash === matched.tokenHash);
+          if (!stillPresent || !account || (account.credentialVersion ?? 0) !== expectedGen) {
+            // Stale link: the credential moved on since it was issued —
+            // consume it so it cannot be retried (best-effort).
+            if (stillPresent) await removeResetToken(matched.tokenHash);
             return [400, { error: 'invalid or expired reset token' }];
           }
           const prev = {
@@ -636,12 +695,14 @@ export default [
             else delete account.passwordChangedAt;
             if (prev.hasVersion) account.credentialVersion = prev.credentialVersion;
             else delete account.credentialVersion;
-            if (matched.exp >= Date.now()) tokens.push(matched);
+            // The token was never removed from the store on this path: a
+            // failed password write must leave the caller's link retryable.
             throw err;
           }
-          // Best-effort cleanup: incremented credentialVersion above already
-          // makes this reset token unusable even after a restart.
-          await persistResetTokens().catch(() => {});
+          // Consume the token only now that the password write succeeded —
+          // the generation bump above already prevents its reuse, so a
+          // failed removal here never re-enables it.
+          await removeResetToken(matched.tokenHash);
           return [200, { ok: true }];
         });
       },

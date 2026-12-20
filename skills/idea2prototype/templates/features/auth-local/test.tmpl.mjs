@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { start } from '../server.mjs';
@@ -23,6 +23,14 @@ let freshAuthCounter = 0;
 const freshAuth = async () => import(`../routes/auth.mjs?instance=${++freshAuthCounter}`);
 const handler = (mod, path, method) => mod.default.find((r) => r.path === path).methods[method];
 const reqWith = (cookie) => ({ headers: cookie ? { cookie } : {}, socket: {} });
+
+// The reset flow acknowledges requests before its delivery task runs
+// (setImmediate), so tests poll for that task's side effects instead of
+// assuming the handler awaited them.
+const waitFor = async (probe, what) => {
+  for (let i = 0; i < 400 && !probe(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  if (!probe()) throw new Error(`timed out waiting for ${what}`);
+};
 
 test('auth-local full session flow', async () => {
   const app = await start(0);
@@ -255,6 +263,8 @@ test('auth-local password reset token flow is single-use', async () => {
       body: JSON.stringify({ username }),
     });
     assert.equal(reqKnown.status, 200);
+    // Delivery runs after the acknowledgment — wait for the link.
+    await waitFor(() => captured !== null, 'the notifier to capture the reset link');
     assert.ok(captured && typeof captured.token === 'string' && captured.token.length >= 32);
 
     const confirm = await fetch(`${base}/api/auth/reset-confirm`, {
@@ -307,6 +317,7 @@ test('auth-local password change invalidates outstanding reset tokens (credentia
 
     const [resetStatus] = await handler(first, '/api/auth/reset-request', 'POST')({ body: { username } });
     assert.equal(resetStatus, 200);
+    await waitFor(() => captured !== null, 'the notifier to capture the reset link');
     assert.ok(captured, 'the notifier captured the reset link');
 
     // The password change bumps the persisted credentialVersion (and clears
@@ -423,6 +434,158 @@ test('auth-local password change stays 200 when the reset store is unreadable mi
     });
     assert.equal(reloginStatus, 200);
   } finally {
+    if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
+    else process.env.I2P_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auth-local reset request acknowledges before delivery and survives a failing notifier', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'i2p-auth-deliver-'));
+  const prevDataDir = process.env.I2P_DATA_DIR;
+  process.env.I2P_DATA_DIR = dir;
+  const prevError = console.error;
+  const errors = [];
+  console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+  try {
+    const auth = await freshAuth();
+    const username = `ivan_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const [regStatus] = await handler(auth, '/api/auth/register', 'POST')({ body: { username, password: 'delivery story 1' } });
+    assert.equal(regStatus, 201);
+
+    // The acknowledgment must leave before any account-specific work: a
+    // slower (or failing) path for real accounts would reveal which
+    // usernames exist. Pin the ORDER, then the failure contract: a throwing
+    // notifier never changes the already-sent response; the link is saved
+    // anyway and the failure is logged.
+    const order = [];
+    const prevNotifier = auth.setResetNotifier(() => {
+      order.push('delivered');
+      throw new Error('SMTP is down');
+    });
+    const [knownStatus] = await handler(auth, '/api/auth/reset-request', 'POST')({ body: { username } });
+    order.push('acked');
+    const [unknownStatus] = await handler(auth, '/api/auth/reset-request', 'POST')({ body: { username: `ghost_${username}` } });
+    assert.equal(knownStatus, 200);
+    assert.equal(unknownStatus, 200);
+    await waitFor(() => order.includes('delivered'), 'the post-acknowledgment delivery');
+    assert.deepEqual(order, ['acked', 'delivered']);
+    assert.ok(errors.some((line) => line.includes('reset notifier failed')), 'the notifier failure is logged');
+    const stored = JSON.parse(readFileSync(join(dir, 'reset-tokens.json'), 'utf8'));
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].username, username);
+    auth.setResetNotifier(prevNotifier);
+  } finally {
+    console.error = prevError;
+    if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
+    else process.env.I2P_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auth-local failed reset-link replacement keeps the previous link usable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'i2p-auth-replace-'));
+  const prevDataDir = process.env.I2P_DATA_DIR;
+  process.env.I2P_DATA_DIR = dir;
+  const prevError = console.error;
+  const errors = [];
+  console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+  try {
+    const auth = await freshAuth();
+    const username = `judy_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const [regStatus] = await handler(auth, '/api/auth/register', 'POST')({ body: { username, password: 'replacement story 1' } });
+    assert.equal(regStatus, 201);
+    const links = [];
+    const prevNotifier = auth.setResetNotifier((info) => { links.push(info); });
+    const [firstStatus] = await handler(auth, '/api/auth/reset-request', 'POST')({ body: { username } });
+    assert.equal(firstStatus, 200);
+    await waitFor(() => links.length === 1, 'the first reset link');
+
+    // Fail the replacement's store write: a directory at the temp-file path
+    // makes writeFile throw before the rename (EISDIR — a non-ENOENT error
+    // the strict loader propagates), while the store file itself stays
+    // readable.
+    mkdirSync(join(dir, `reset-tokens.json.${process.pid}.tmp`));
+    const [secondStatus] = await handler(auth, '/api/auth/reset-request', 'POST')({ body: { username } });
+    assert.equal(secondStatus, 200);
+    await waitFor(() => errors.some((line) => line.includes('could not persist the reset token')), 'the failed replacement to roll back');
+    assert.equal(links.length, 1, 'the undelivered replacement never reaches the notifier');
+
+    // The first link still confirms: the write failure must not strand the
+    // replacement in the live store, where it would 400 the old link until
+    // a restart re-reads the file.
+    const [confirmStatus] = await handler(auth, '/api/auth/reset-confirm', 'POST')({ body: { token: links[0].token, newPassword: 'rescued link works' } });
+    assert.equal(confirmStatus, 200);
+    const [loginStatus] = await handler(auth, '/api/auth/login', 'POST')({ body: { username, password: 'rescued link works' } });
+    assert.equal(loginStatus, 200);
+    auth.setResetNotifier(prevNotifier);
+  } finally {
+    console.error = prevError;
+    if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
+    else process.env.I2P_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auth-local failed password write keeps the reset link retryable across a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'i2p-auth-retry-'));
+  const prevDataDir = process.env.I2P_DATA_DIR;
+  process.env.I2P_DATA_DIR = dir;
+  const usersPath = join(dir, 'users.json');
+  const tmpPath = join(dir, `users.json.${process.pid}.tmp`);
+  try {
+    const first = await freshAuth();
+    const userA = `kate_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const userB = `liam_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    for (const name of [userA, userB]) {
+      const [regStatus] = await handler(first, '/api/auth/register', 'POST')({ body: { username: name, password: 'retry story 1' } });
+      assert.equal(regStatus, 201);
+    }
+    const links = [];
+    const prevNotifier = first.setResetNotifier((info) => { links.push(info); });
+    const [resetStatus] = await handler(first, '/api/auth/reset-request', 'POST')({ body: { username: userA } });
+    assert.equal(resetStatus, 200);
+    await waitFor(() => links.length === 1, 'A\'s reset link');
+
+    // Fail A's password write mid-confirmation. On Windows a read-only
+    // users.json makes the atomic rename retry EPERM for ~2s — a window in
+    // which the confirmation is in flight; a second account's reset request
+    // then persists the token store from the live list. POSIX has no
+    // portable per-file rename blocker, so the interleaving is only pinned
+    // on the Windows lane; the retryability itself is asserted everywhere.
+    if (process.platform === 'win32') {
+      chmodSync(usersPath, 0o444);
+      const confirmA = handler(first, '/api/auth/reset-confirm', 'POST')({ body: { token: links[0].token, newPassword: 'retry story 2' } });
+      // The temp file is written after the live list is touched — its
+      // appearance orders B's store write inside A's failed confirm.
+      await waitFor(() => existsSync(tmpPath), 'A\'s in-flight password write');
+      const [resetBStatus] = await handler(first, '/api/auth/reset-request', 'POST')({ body: { username: userB } });
+      assert.equal(resetBStatus, 200);
+      await assert.rejects(confirmA, (err) => ['EPERM', 'EACCES', 'EBUSY'].includes(err?.code));
+      await waitFor(() => links.length === 2, 'B\'s reset link');
+      chmodSync(usersPath, 0o666);
+      // Restart: the persisted list must still hold A's link — B's write ran
+      // while A's confirmation was failing, and a failed password write must
+      // not have let it commit the link's removal.
+      const second = await freshAuth();
+      const [confirmAgain] = await handler(second, '/api/auth/reset-confirm', 'POST')({ body: { token: links[0].token, newPassword: 'retry story 2' } });
+      assert.equal(confirmAgain, 200);
+      const [loginStatus] = await handler(second, '/api/auth/login', 'POST')({ body: { username: userA, password: 'retry story 2' } });
+      assert.equal(loginStatus, 200);
+    } else {
+      // Instant write failure (writeFile to a directory path) with no
+      // in-flight window: the link must simply survive the failed confirm.
+      mkdirSync(tmpPath);
+      await assert.rejects(handler(first, '/api/auth/reset-confirm', 'POST')({ body: { token: links[0].token, newPassword: 'retry story 2' } }));
+      rmSync(tmpPath, { recursive: true, force: true });
+      const [retryStatus] = await handler(first, '/api/auth/reset-confirm', 'POST')({ body: { token: links[0].token, newPassword: 'retry story 2' } });
+      assert.equal(retryStatus, 200);
+      const [loginStatus] = await handler(first, '/api/auth/login', 'POST')({ body: { username: userA, password: 'retry story 2' } });
+      assert.equal(loginStatus, 200);
+    }
+    first.setResetNotifier(prevNotifier);
+  } finally {
+    try { chmodSync(usersPath, 0o666); } catch {}
     if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
     else process.env.I2P_DATA_DIR = prevDataDir;
     rmSync(dir, { recursive: true, force: true });
