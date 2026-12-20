@@ -81,6 +81,16 @@ test('{{resource}} list pages with limit/offset and filters by equality', async 
   const app = await start(0);
   const base = `http://127.0.0.1:${app.port}/api/{{resource}}`;
   try {
+    // Exact counts need a known starting state: check runs test files
+    // serially in sorted order, so a later file sees an earlier file's
+    // writes — sweep any rows left behind before counting.
+    const clear = async () => {
+      for (const item of await (await fetch(base)).json()) {
+        await fetch(`${base}/${item.id}`, { method: 'DELETE' });
+      }
+    };
+    await clear();
+
     const mk = async (title, tag) =>
       (await (
         await fetch(base, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ title, tag }) })
@@ -103,9 +113,8 @@ test('{{resource}} list pages with limit/offset and filters by equality', async 
     assert.equal((await (await fetch(`${base}`)).json()).length, 3);
     assert.equal((await (await fetch(`${base}?limit=0`)).json()).length, 3);
 
-    for (const item of await (await fetch(base)).json()) {
-      await fetch(`${base}/${item.id}`, { method: 'DELETE' });
-    }
+    // Leave the store empty for the next test file.
+    await clear();
   } finally {
     await app.close();
   }
