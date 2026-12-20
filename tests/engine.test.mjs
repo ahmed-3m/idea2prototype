@@ -4801,8 +4801,9 @@ test('add deploy keeps the web and api projects green and auto-loads .env on sta
     await readFile(join(projectDir, name), 'utf8');
   }
 
-  // Write a .env with PORT=0 + custom HOST and run server.mjs directly.
-  await writeFile(join(projectDir, '.env'), 'HOST=127.0.0.1\nPORT=0\n');
+  // Write a .env with a non-default HOST (localhost) + PORT=0 so removing loadEnv()
+  // fails this test instead of matching the default 127.0.0.1 bind.
+  await writeFile(join(projectDir, '.env'), 'HOST=localhost\nPORT=0\n');
   const childEnv = { ...process.env };
   delete childEnv.PORT;
   delete childEnv.HOST;
@@ -4818,10 +4819,10 @@ test('add deploy keeps the web and api projects green and auto-loads .env on sta
   child.on('exit', () => { exited = true; });
   try {
     const port = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`server did not boot; got: ${out}\n${errOut}`)), 10_000);
+      const timer = setTimeout(() => reject(new Error(`server did not boot on localhost; got: ${out}\n${errOut}`)), 10_000);
       child.stdout.on('data', (chunk) => {
         out += chunk;
-        const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
+        const m = /http:\/\/localhost:(\d+)/.exec(out);
         if (m) {
           clearTimeout(timer);
           resolve(Number(m[1]));
@@ -4830,8 +4831,14 @@ test('add deploy keeps the web and api projects green and auto-loads .env on sta
       child.on('error', (err) => { clearTimeout(timer); reject(err); });
       child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`exited ${code}: ${out}\n${errOut}`)); });
     });
-    const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(5_000) });
-    assert.equal(res.status, 200);
+    const { address, family } = await lookupHost('localhost');
+    const status = await new Promise((resolve, reject) => {
+      const req = request({ host: address, family, port, path: '/api/health', timeout: 5_000 }, (res) => { res.resume(); resolve(res.statusCode); });
+      req.on('timeout', () => req.destroy(new Error('GET /api/health via localhost timed out')));
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(status, 200);
   } finally {
     if (!exited) {
       child.kill();
