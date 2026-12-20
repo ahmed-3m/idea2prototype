@@ -212,7 +212,7 @@ test('add auth-local keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /15 tests passed/); // 3 web + 12 auth
+  assert.match(stdout, /17 tests passed/); // 3 web + 14 auth
 });
 
 // Shared helper for the template-behavior tests: boot a scaffold's server as
@@ -549,7 +549,7 @@ test('add auth-local passes check twice in a row (re-check loop)', async (t) => 
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(second.stdout, /15 tests passed/); // 3 web + 12 auth
+  assert.match(second.stdout, /17 tests passed/); // 3 web + 14 auth
 });
 
 // HMAC key '' is public. An empty or whitespace-only data/.auth-secret used
@@ -740,7 +740,7 @@ test('stacking multiple features keeps the project green', async (t) => {
   await i2p(['add', 'rate-limit'], { cwd: projectDir });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /24 tests passed/); // 3 web + 12 auth + 3+3 crud + 3 rate-limit
+  assert.match(stdout, /26 tests passed/); // 3 web + 14 auth + 3+3 crud + 3 rate-limit
 });
 
 // Executes the SKILL.md "Composing features" worked example literally:
@@ -813,7 +813,7 @@ test('protected posts: non-object body still 400 with a session', async () => {
 
   const first = await i2p(['check'], { cwd: projectDir });
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(first.stdout, /17 tests passed/); // 3 web + 12 auth + 2 protected posts
+  assert.match(first.stdout, /19 tests passed/); // 3 web + 14 auth + 2 protected posts
   // The unique-username pattern must also survive a re-check (data persists).
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
@@ -831,6 +831,23 @@ test('add rate-limit keeps the web project green', async (t) => {
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
   assert.match(stdout, /6 tests passed/); // 3 web + 3 rate-limit (headers, keys, budget independence)
+});
+
+// #106.4: whichever order the two features are added in, `add` must say that
+// auth-local's login is not rate-limited by default and where the wrapper
+// belongs — on the add that completes the pair, never the first one.
+test('add names the login rate-limit wrapper when auth-local meets rate-limit, both add orders', async (t) => {
+  const note = /note: auth-local \+ rate-limit — wrap POST \/api\/auth\/login and POST \/api\/auth\/register with rateLimit\(\) \(login is not rate-limited by default\)/;
+  for (const order of [['auth-local', 'rate-limit'], ['rate-limit', 'auth-local']]) {
+    const projectDir = await scaffold(t, {});
+    const outs = [];
+    for (const feature of order) {
+      const { stdout } = await i2p(['add', feature], { cwd: projectDir });
+      outs.push(stdout);
+    }
+    assert.doesNotMatch(outs[0], note, `first add (${order[0]}) must stay silent`);
+    assert.match(outs[1], note, `second add (${order[1]}) must name the wrapper`);
+  }
 });
 
 test('add cors keeps the web project green', async (t) => {

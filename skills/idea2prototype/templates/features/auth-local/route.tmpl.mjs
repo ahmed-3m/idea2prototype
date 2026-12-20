@@ -3,7 +3,7 @@
 // HTTPS Secure cookies, and password change / reset-token flows. Zero dependencies.
 // Compose into other routes: import { requireAuth } from './auth.mjs'
 //   methods: { GET: requireAuth(async (ctx) => [200, { hello: ctx.user.username }]) }
-import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -337,12 +337,18 @@ async function getSecret() {
   return secretReady;
 }
 
+// Async scrypt (#106): the sync form blocked the event loop for every
+// register and login. All callers await; the unknown-user path still runs
+// the same scrypt cost below, so response time does not reveal which
+// usernames exist.
 function hashPassword(password, salt) {
-  return scryptSync(password, salt, 64).toString('hex');
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
+  });
 }
 
-function verifyPassword(password, salt, expectedHex) {
-  const actual = Buffer.from(hashPassword(password, salt), 'hex');
+async function verifyPassword(password, salt, expectedHex) {
+  const actual = Buffer.from(await hashPassword(password, salt), 'hex');
   const expected = Buffer.from(expectedHex, 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
@@ -441,7 +447,10 @@ export function requireAuth(handler) {
   };
 }
 
-const validUsername = (u) => typeof u === 'string' && /^[a-zA-Z0-9_.-]{3,32}$/.test(u);
+// Email-style logins (#106): @ and + are allowed so the username can be an
+// email address; 3-254 spans the shortest handle to the longest address the
+// cookie can reasonably carry. Local-part pragmatism, not RFC 5322.
+const validUsername = (u) => typeof u === 'string' && /^[a-zA-Z0-9_.@+-]{3,254}$/.test(u);
 const validPassword = (p) => typeof p === 'string' && p.length >= 8 && p.length <= 200;
 
 export default [
@@ -451,7 +460,7 @@ export default [
       POST: async ({ body }) => {
         if (!body || typeof body !== 'object' || Array.isArray(body)) return [400, { error: 'JSON object body required' }];
         const { username, password } = body;
-        if (!validUsername(username)) return [400, { error: 'username must be 3-32 chars: letters, digits, _ . -' }];
+        if (!validUsername(username)) return [400, { error: 'username must be 3-254 chars: letters, digits, _ . - @ +' }];
         if (!validPassword(password)) return [400, { error: 'password must be 8-200 chars' }];
         return withAccountLock(username, async () => {
           const users = await loadUsers();
@@ -460,7 +469,7 @@ export default [
           const entry = {
             username,
             salt,
-            hash: hashPassword(password, salt),
+            hash: await hashPassword(password, salt),
             credentialVersion: 0,
             createdAt: new Date().toISOString(),
           };
@@ -490,7 +499,7 @@ export default [
         const user = users.find((u) => u.username === username);
         const verifiedChangedAt = user?.passwordChangedAt ?? 0;
         const verifiedVersion = user?.credentialVersion ?? 0;
-        const matched = verifyPassword(
+        const matched = await verifyPassword(
           password,
           user ? user.salt : DUMMY_SALT,
           user ? user.hash : DUMMY_HASH,
@@ -553,7 +562,7 @@ export default [
         return withAccountLock(user.username, async () => {
           const account = (await loadUsers()).find((u) => u.username === user.username);
           if (!account) return [401, { error: 'authentication required' }];
-          if (!verifyPassword(currentPassword, account.salt, account.hash)) {
+          if (!(await verifyPassword(currentPassword, account.salt, account.hash))) {
             return [401, { error: 'invalid current password' }];
           }
           const prev = {
@@ -566,7 +575,7 @@ export default [
           };
           const salt = randomUUID();
           account.salt = salt;
-          account.hash = hashPassword(newPassword, salt);
+          account.hash = await hashPassword(newPassword, salt);
           account.passwordChangedAt = Math.max(Date.now(), (prev.passwordChangedAt ?? 0) + 1);
           account.credentialVersion = (prev.credentialVersion ?? 0) + 1;
           try {
@@ -730,7 +739,7 @@ export default [
           };
           const salt = randomUUID();
           account.salt = salt;
-          account.hash = hashPassword(newPassword, salt);
+          account.hash = await hashPassword(newPassword, salt);
           account.passwordChangedAt = Math.max(Date.now(), (prev.passwordChangedAt ?? 0) + 1);
           account.credentialVersion = (prev.credentialVersion ?? 0) + 1;
           try {
