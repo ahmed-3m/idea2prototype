@@ -381,11 +381,16 @@ const FEATURES = {
 
 // api-crud resource names that would collide with another feature's data
 // store, route file, or URL path — in EITHER add order, so a file-exists
-// check alone can't catch them. "users" is the dangerous one: a CRUD resource
-// over data/users.json serves auth-local's salts + hashes to anonymous GETs
-// and lets anonymous POSTs plant login-capable accounts.
+// check alone can't catch them. "users" and the two auth store names are
+// the dangerous ones: a CRUD resource over data/users.json serves
+// auth-local's salts + hashes to anonymous GETs and lets anonymous POSTs
+// plant login-capable accounts; over data/reset-tokens.json it plants
+// password-reset tokens for anyone's account (account takeover), and over
+// data/revoked-sessions.json it un-revokes logged-out sessions.
 const RESERVED_RESOURCES = new Map([
   ['users', 'auth-local stores accounts in data/users.json'],
+  ['reset-tokens', 'auth-local stores password-reset tokens in data/reset-tokens.json'],
+  ['revoked-sessions', 'auth-local stores logout revocations in data/revoked-sessions.json'],
   ['auth', 'auth-local owns routes/auth.mjs and /api/auth/*'],
   ['jobs', 'worker-jobs owns data/jobs.json, routes/jobs.mjs and /api/jobs'],
   ['uploads', 'upload owns routes/uploads.mjs and /api/uploads'],

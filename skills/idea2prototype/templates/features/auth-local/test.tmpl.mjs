@@ -591,3 +591,85 @@ test('auth-local failed password write keeps the reset link retryable across a r
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('auth-local login refuses credentials that changed while the secret was loading', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'i2p-auth-loginrace-'));
+  const prevDataDir = process.env.I2P_DATA_DIR;
+  process.env.I2P_DATA_DIR = dir;
+  try {
+    const auth = await freshAuth();
+    const username = `mia_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const [regStatus] = await handler(auth, '/api/auth/register', 'POST')({ body: { username, password: 'race pass 1' } });
+    assert.equal(regStatus, 201);
+    const links = [];
+    const prevNotifier = auth.setResetNotifier((info) => { links.push(info); });
+    const [reqStatus] = await handler(auth, '/api/auth/reset-request', 'POST')({ body: { username } });
+    assert.equal(reqStatus, 200);
+    await waitFor(() => links.length === 1, 'the reset link');
+    auth.setResetNotifier(prevNotifier);
+
+    // The store chains are warm, but the session secret is still cold —
+    // nothing has minted a session yet. Fire the login first, then the
+    // confirmation: login verifies the old password and parks in
+    // getSecret()'s cold disk I/O; the confirmation's in-memory commit
+    // (synchronous, microtask-queued) lands before that read completes, so
+    // login resumes to a changed credential. It must refuse rather than
+    // mint a session for the credentials it verified a moment too early.
+    const loginP = handler(auth, '/api/auth/login', 'POST')({ body: { username, password: 'race pass 1' }, req: reqWith() });
+    const confirmP = handler(auth, '/api/auth/reset-confirm', 'POST')({ body: { token: links[0].token, newPassword: 'race pass 2' } });
+    const [loginStatus] = await loginP;
+    assert.equal(loginStatus, 401);
+    const [confirmStatus] = await confirmP;
+    assert.equal(confirmStatus, 200);
+
+    // The confirmed password is the live one now.
+    const [reloginStatus] = await handler(auth, '/api/auth/login', 'POST')({ body: { username, password: 'race pass 2' }, req: reqWith() });
+    assert.equal(reloginStatus, 200);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
+    else process.env.I2P_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auth-local a stalled reset notifier does not block the account lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'i2p-auth-stall-'));
+  const prevDataDir = process.env.I2P_DATA_DIR;
+  process.env.I2P_DATA_DIR = dir;
+  try {
+    const auth = await freshAuth();
+    const username = `neil_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const [regStatus] = await handler(auth, '/api/auth/register', 'POST')({ body: { username, password: 'stall pass 1' } });
+    assert.equal(regStatus, 201);
+    const [, , loginHeaders] = await handler(auth, '/api/auth/login', 'POST')({ body: { username, password: 'stall pass 1' }, req: reqWith() });
+    const cookie = loginHeaders['set-cookie'].split(';')[0];
+
+    // The notifier accepts the delivery and then never settles — an
+    // email/SMS gateway wedging mid-send.
+    let entered = false;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const prevNotifier = auth.setResetNotifier(() => { entered = true; return gate; });
+    const [reqStatus] = await handler(auth, '/api/auth/reset-request', 'POST')({ body: { username } });
+    assert.equal(reqStatus, 200);
+    await waitFor(() => entered, 'the stalled notifier to take the delivery');
+
+    // The notifier is wedged mid-delivery, but it runs OUTSIDE the account
+    // lock: credential operations for this account must still complete.
+    const changeP = handler(auth, '/api/auth/password', 'POST')({
+      body: { currentPassword: 'stall pass 1', newPassword: 'stall pass 2' },
+      req: reqWith(cookie),
+    });
+    const [changeStatus] = await Promise.race([
+      changeP,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('the password change is blocked behind the stalled notifier')), 2_000)),
+    ]);
+    assert.equal(changeStatus, 200);
+    release();
+    auth.setResetNotifier(prevNotifier);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.I2P_DATA_DIR;
+    else process.env.I2P_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

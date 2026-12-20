@@ -212,7 +212,7 @@ test('add auth-local keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'auth-local' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /13 tests passed/); // 3 web + 10 auth
+  assert.match(stdout, /15 tests passed/); // 3 web + 12 auth
 });
 
 // Shared helper for the template-behavior tests: boot a scaffold's server as
@@ -435,7 +435,7 @@ test('add auth-local passes check twice in a row (re-check loop)', async (t) => 
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(second.stdout, /13 tests passed/); // 3 web + 10 auth
+  assert.match(second.stdout, /15 tests passed/); // 3 web + 12 auth
 });
 
 // HMAC key '' is public. An empty or whitespace-only data/.auth-secret used
@@ -626,7 +626,7 @@ test('stacking multiple features keeps the project green', async (t) => {
   await i2p(['add', 'rate-limit'], { cwd: projectDir });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /22 tests passed/); // 3 web + 10 auth + 3+3 crud + 3 rate-limit
+  assert.match(stdout, /24 tests passed/); // 3 web + 12 auth + 3+3 crud + 3 rate-limit
 });
 
 // Executes the SKILL.md "Composing features" worked example literally:
@@ -699,7 +699,7 @@ test('protected posts: non-object body still 400 with a session', async () => {
 
   const first = await i2p(['check'], { cwd: projectDir });
   assert.match(first.stdout, /PASS \(3\/3 passed\)/);
-  assert.match(first.stdout, /15 tests passed/); // 3 web + 10 auth + 2 protected posts
+  assert.match(first.stdout, /17 tests passed/); // 3 web + 12 auth + 2 protected posts
   // The unique-username pattern must also survive a re-check (data persists).
   const second = await i2p(['check'], { cwd: projectDir });
   assert.match(second.stdout, /PASS \(3\/3 passed\)/);
@@ -4888,9 +4888,18 @@ test('add sqlite-store refuses Node 22.5.0 and 23.3.0 because node:sqlite is unf
   }
 });
 
-test('add api-crud refuses db and env as reserved resource names', async (t) => {
+test('add api-crud refuses reserved resource names (auth stores, sqlite, deploy)', async (t) => {
   const projectDir = await scaffold(t, {});
-  for (const [resource, owner] of [['db', /sqlite-store/], ['env', /deploy/]]) {
+  // reset-tokens / revoked-sessions are the account-takeover class: a CRUD
+  // resource over either file lets anonymous POSTs plant password-reset
+  // tokens or un-revoke logged-out sessions.
+  const cases = [
+    ['reset-tokens', /auth-local/],
+    ['revoked-sessions', /auth-local/],
+    ['db', /sqlite-store/],
+    ['env', /deploy/],
+  ];
+  for (const [resource, owner] of cases) {
     await assert.rejects(
       i2p(['add', 'api-crud', '--resource', resource], { cwd: projectDir }),
       (err) => /is reserved/.test(err.stderr) && owner.test(err.stderr),

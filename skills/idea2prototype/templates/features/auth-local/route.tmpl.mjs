@@ -351,13 +351,12 @@ function isSecureRequest(req) {
 }
 
 // Call getSecret() before makeToken — the token signs with secretCache.
-function makeToken(username, passwordChangedAt = 0) {
+function makeToken(username) {
   const now = Date.now();
-  const iat = passwordChangedAt ? Math.max(now, passwordChangedAt + 1) : now;
   const body = Buffer.from(JSON.stringify({
     u: username,
     jti: randomUUID(),
-    iat,
+    iat: now,
     exp: now + SESSION_TTL_MS,
   })).toString('base64url');
   const mac = createHmac('sha256', secretCache).update(body).digest('base64url');
@@ -465,7 +464,8 @@ export default [
       POST: async ({ body, req }) => {
         const username = body?.username;
         const password = typeof body?.password === 'string' ? body.password : '';
-        const user = (await loadUsers()).find((u) => u.username === username);
+        const users = await loadUsers();
+        const user = users.find((u) => u.username === username);
         const verifiedChangedAt = user?.passwordChangedAt ?? 0;
         const matched = verifyPassword(
           password,
@@ -474,9 +474,18 @@ export default [
         );
         if (!user || !matched) return [401, { error: 'invalid credentials' }];
         await getSecret();
-        // Mint from the credential generation verified above so a concurrent
-        // password change during getSecret() cannot bless an old-password login.
-        return [200, { username }, { 'set-cookie': sessionCookie(makeToken(username, verifiedChangedAt), req) }];
+        // getSecret() yields for disk I/O on a cold cache — a concurrent
+        // password change or reset confirmation can commit its new
+        // credentials while login waits. The session must bind to the
+        // credentials actually verified: re-read the live account
+        // (synchronously — the store is in memory) and refuse if the
+        // credential generation moved. Nothing can interleave below: the
+        // comparison and the mint share this synchronous block.
+        const current = users.find((u) => u.username === username);
+        if (!current || (current.passwordChangedAt ?? 0) !== verifiedChangedAt) {
+          return [401, { error: 'invalid credentials' }];
+        }
+        return [200, { username }, { 'set-cookie': sessionCookie(makeToken(username), req) }];
       },
     },
   },
@@ -587,6 +596,11 @@ export default [
         // rateLimit() when public-facing.
         if (account) {
           setImmediate(() => {
+            // The store write runs under the account lock; the notifier does
+            // NOT — a stalled email/SMS gateway must never queue later
+            // password changes or reset requests for this account. A notifier
+            // failure only loses this one delivery: the link is already
+            // saved, and the user can re-request it.
             withAccountLock(account.username, async () => {
               const token = randomBytes(32).toString('hex');
               const expiresAt = Date.now() + RESET_TTL_MS;
@@ -614,18 +628,23 @@ export default [
                 tokens.splice(tokens.indexOf(entry), 1);
                 for (const prev of removed) tokens.push(prev);
                 console.error(`[auth] could not persist the reset token for ${account.username} (${err?.code ?? err}) — the previous link stays active`);
-                return;
+                return null;
               }
-              try {
-                await resetNotifier({ username: account.username, token, expiresAt });
-              } catch (err) {
-                // The link IS saved; only its delivery failed. Never fail an
-                // already-acknowledged request for it.
-                console.error(`[auth] reset notifier failed for ${account.username} (${err?.code ?? err}) — the new link is saved but was not delivered`);
-              }
-            }).catch((err) => {
-              console.error(`[auth] reset token delivery failed for ${account.username} (${err?.code ?? err})`);
-            });
+              return { token, expiresAt };
+            })
+              .then(async (delivery) => {
+                if (!delivery) return;
+                try {
+                  await resetNotifier({ username: account.username, token: delivery.token, expiresAt: delivery.expiresAt });
+                } catch (err) {
+                  // The link IS saved; only its delivery failed. Never fail
+                  // an already-acknowledged request for it.
+                  console.error(`[auth] reset notifier failed for ${account.username} (${err?.code ?? err}) — the new link is saved but was not delivered`);
+                }
+              })
+              .catch((err) => {
+                console.error(`[auth] reset token delivery failed for ${account.username} (${err?.code ?? err})`);
+              });
           });
         }
         // Always answer 200 so reset requests never reveal which usernames exist.
