@@ -919,6 +919,53 @@ test('check fails cleanly on a syntax error', async (t) => {
   );
 });
 
+// #103: a FAIL verdict used to name only the file (syntax) or the test name
+// (tests) — the agent had to re-run node --check or the suite itself to see
+// the actual error. Both notes now carry the first line of the message, in
+// the text output and in the --json step notes alike.
+test('syntax FAIL notes carry the actual SyntaxError message', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'broken.mjs'), 'const broken = ({\n');
+  await writeFile(join(projectDir, 'public', 'alsobroken.js'), 'const broken = ({\n');
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  const server = syntax.notes.find((n) => /broken\.mjs/.test(n));
+  assert.ok(server, `notes: ${JSON.stringify(syntax.notes)}`);
+  assert.match(server, /broken\.mjs:\d+ — SyntaxError: Unexpected end of input/);
+  const front = syntax.notes.find((n) => /alsobroken\.js/.test(n));
+  assert.ok(front, `notes: ${JSON.stringify(syntax.notes)}`);
+  assert.match(front, /does not parse as ESM or classic script — SyntaxError: Unexpected end of input/);
+});
+
+test('tests FAIL notes carry the first assertion line and thrown error messages', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await writeFile(
+    join(projectDir, 'tests', 'broke.test.mjs'),
+    [
+      "import { test } from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "test('web app serves list', async () => {",
+      '  assert.equal(200, 401);',
+      '});',
+      "test('throws plainly', () => {",
+      "  throw new Error('user not found');",
+      '});',
+      '',
+    ].join('\n'),
+  );
+  const report = await checkJson(projectDir);
+  const tests = stepNamed(report, 'tests');
+  assert.equal(tests.status, 'fail');
+  const assertion = tests.notes.find((n) => n.startsWith('web app serves list'));
+  assert.ok(assertion, `notes: ${JSON.stringify(tests.notes)}`);
+  assert.match(assertion, /web app serves list — Expected values to be strictly equal: 200 !== 401/);
+  const thrown = tests.notes.find((n) => n.startsWith('throws plainly'));
+  assert.ok(thrown, `notes: ${JSON.stringify(tests.notes)}`);
+  assert.match(thrown, /throws plainly — user not found/);
+});
+
 test('verify judges a foreign (non-scaffolded) project from another cwd', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'i2p-foreign-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -3492,7 +3539,8 @@ test('a failing test is named even when a handle it left open keeps the run from
   // none, and only the TAP lines are left to count.
   assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
   assert.deepEqual(step.notes, [
-    'fails before closing its server',
+    // #103: the note carries the error's own message, not just the test's name
+    'fails before closing its server — boom',
     'after that the run never finished: a handle (server, timer, socket) that a failing test left open keeps the process alive',
   ]);
 });
@@ -3553,7 +3601,10 @@ test('a failing test whose title ends with a test filename is still reported', {
   assert.ok(err, 'must fail');
   const step = testsStep(err);
   assert.match(step.detail, /^1 failed of \d+$/, `detail: ${step.detail}`);
-  assert.ok(step.notes.includes('renders a.test.mjs'), `notes: ${JSON.stringify(step.notes)}`);
+  assert.ok(
+    step.notes.some((n) => n.startsWith('renders a.test.mjs')),
+    `notes: ${JSON.stringify(step.notes)}`,
+  );
 });
 
 // Review of Loop F4 (Cursor Bugbot): a top-level throw emits only a file-level
