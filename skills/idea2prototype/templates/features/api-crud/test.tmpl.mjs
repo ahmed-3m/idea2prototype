@@ -123,6 +123,9 @@ test('{{resource}} list pages with limit/offset and filters by equality', async 
     assert.equal((await (await fetch(`${base}`)).json()).length, 3);
     assert.equal((await (await fetch(`${base}?limit=0`)).json()).length, 3);
     assert.equal((await (await fetch(`${base}?limit=0.5`)).json()).length, 3);
+    // overflowing limit clamps to the cap; overflowing offset returns an empty page
+    assert.equal((await (await fetch(`${base}?limit=1e309`)).json()).length, 3);
+    assert.equal((await (await fetch(`${base}?offset=1e309`)).json()).length, 0);
 
     // Leave the store empty for the next test file.
     await clear();

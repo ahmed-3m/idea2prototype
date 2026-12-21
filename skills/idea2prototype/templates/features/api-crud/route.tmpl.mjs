@@ -140,8 +140,8 @@ export default [
         // capped at 100 so one request can never page unbounded data.
         const limitWanted = Number(url.searchParams.get('limit'));
         const offsetWanted = Number(url.searchParams.get('offset'));
-        const limit = Number.isFinite(limitWanted) && limitWanted >= 1 ? Math.min(Math.trunc(limitWanted), 100) : items.length;
-        const offset = Number.isFinite(offsetWanted) && offsetWanted > 0 ? Math.trunc(offsetWanted) : 0;
+        const limit = !Number.isNaN(limitWanted) && limitWanted >= 1 ? Math.min(Math.trunc(limitWanted), 100) : items.length;
+        const offset = !Number.isNaN(offsetWanted) && offsetWanted > 0 ? Math.trunc(offsetWanted) : 0;
         return [200, items.slice(offset, offset + limit)];
       },
       POST: async ({ body }) => {

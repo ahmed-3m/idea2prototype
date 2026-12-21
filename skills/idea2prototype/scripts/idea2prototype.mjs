@@ -1607,6 +1607,65 @@ function parseFailure(source, inputType) {
 // concatenated paths (`fetch('/api/' /* c */ + id)`).
 function scanFetchLiterals(src) {
   const found = [];
+  const isLineTerm = (c) => c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029';
+  const decodeJsString = (content) => {
+    let out = '';
+    for (let k = 0; k < content.length; k++) {
+      if (content[k] !== '\\') {
+        out += content[k];
+        continue;
+      }
+      const next = content[++k];
+      if (next === undefined) return null;
+      if (isLineTerm(next)) {
+        if (next === '\r' && content[k + 1] === '\n') k++;
+        continue;
+      }
+      if (next === 'u') {
+        if (content[k + 1] === '{') {
+          const close = content.indexOf('}', k + 2);
+          if (close === -1) return null;
+          const hex = content.slice(k + 2, close);
+          if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+          const code = parseInt(hex, 16);
+          if (code > 0x10ffff) return null;
+          out += String.fromCodePoint(code);
+          k = close;
+        } else {
+          const hex = content.slice(k + 1, k + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+          out += String.fromCharCode(parseInt(hex, 16));
+          k += 4;
+        }
+      } else if (next === 'x') {
+        const hex = content.slice(k + 1, k + 3);
+        if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+        out += String.fromCharCode(parseInt(hex, 16));
+        k += 2;
+      } else if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else if (next === 'b') out += '\b';
+      else if (next === 'f') out += '\f';
+      else if (next === 'v') out += '\v';
+      else if (/[0-7]/.test(next)) return null;
+      else out += next;
+    }
+    return out;
+  };
+  const consumeTemplate = (pos) => {
+    let k = pos;
+    while (k < src.length) {
+      if (src[k] === '\\') {
+        k += 2;
+        continue;
+      }
+      if (src[k] === '`') return { kind: 'end', index: k };
+      if (src[k] === '$' && src[k + 1] === '{') return { kind: 'expr', index: k + 1 };
+      k++;
+    }
+    return { kind: 'eof', index: src.length };
+  };
   const skipWsAndComments = (pos) => {
     let i = pos;
     while (i < src.length) {
@@ -1615,7 +1674,7 @@ function scanFetchLiterals(src) {
       if (/\s/.test(ch)) {
         i++;
       } else if (ch === '/' && next === '/') {
-        while (i < src.length && src[i] !== '\n') i++;
+        while (i < src.length && !isLineTerm(src[i])) i++;
       } else if (ch === '/' && next === '*') {
         i += 2;
         while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
@@ -1628,12 +1687,13 @@ function scanFetchLiterals(src) {
   };
   let prevNonTrivia = '';
   let regexAllowed = true;
+  const templateDepths = [];
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     const next = src[i + 1];
     if (/\s/.test(ch)) continue;
     if (ch === '/' && next === '/') {
-      while (i < src.length && src[i] !== '\n') i++;
+      while (i < src.length && !isLineTerm(src[i])) i++;
       continue;
     }
     if (ch === '/' && next === '*') {
@@ -1645,8 +1705,8 @@ function scanFetchLiterals(src) {
     if (ch === '/' && regexAllowed) {
       i++;
       let inClass = false;
-      while (i < src.length && src[i] !== '\n') {
-        if (src[i] === '\\' && i + 1 < src.length && src[i + 1] !== '\n') {
+      while (i < src.length && !isLineTerm(src[i])) {
+        if (src[i] === '\\' && i + 1 < src.length && !isLineTerm(src[i + 1])) {
           i += 2;
           continue;
         }
@@ -1659,7 +1719,7 @@ function scanFetchLiterals(src) {
       regexAllowed = false;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
+    if (ch === "'" || ch === '"') {
       const q = ch;
       i++;
       while (i < src.length && src[i] !== q) {
@@ -1668,6 +1728,50 @@ function scanFetchLiterals(src) {
       }
       prevNonTrivia = q;
       regexAllowed = false;
+      continue;
+    }
+    if (ch === '`') {
+      const stop = consumeTemplate(i + 1);
+      i = stop.index;
+      if (stop.kind === 'expr') {
+        templateDepths.push(0);
+        prevNonTrivia = '{';
+        regexAllowed = true;
+      } else {
+        prevNonTrivia = '`';
+        regexAllowed = false;
+      }
+      continue;
+    }
+    if (ch === '{' && templateDepths.length > 0) {
+      templateDepths[templateDepths.length - 1]++;
+      prevNonTrivia = ch;
+      regexAllowed = true;
+      continue;
+    }
+    if (ch === '}' && templateDepths.length > 0) {
+      if (templateDepths[templateDepths.length - 1] > 0) {
+        templateDepths[templateDepths.length - 1]--;
+        prevNonTrivia = ch;
+        regexAllowed = true;
+      } else {
+        const stop = consumeTemplate(i + 1);
+        i = stop.index;
+        if (stop.kind === 'expr') {
+          prevNonTrivia = '{';
+          regexAllowed = true;
+        } else {
+          templateDepths.pop();
+          prevNonTrivia = '`';
+          regexAllowed = false;
+        }
+      }
+      continue;
+    }
+    if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      prevNonTrivia = ch + next;
+      regexAllowed = false;
+      i++;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
@@ -1681,23 +1785,20 @@ function scanFetchLiterals(src) {
           const q = src[qPos];
           if (q === "'" || q === '"' || q === '`') {
             let j = qPos + 1;
-            let raw = '';
             let escaped = false;
             while (j < src.length && (src[j] !== q || escaped)) {
               if (escaped) {
-                raw += src[j];
                 escaped = false;
               } else if (src[j] === '\\') {
                 escaped = true;
-              } else {
-                raw += src[j];
               }
               j++;
             }
             if (src[j] === q) {
               const after = skipWsAndComments(j + 1);
               if (src[after] !== '+' && src[after] !== '`') {
-                found.push(raw);
+                const decoded = decodeJsString(src.slice(qPos + 1, j));
+                if (decoded !== null) found.push(decoded);
               }
             }
           }

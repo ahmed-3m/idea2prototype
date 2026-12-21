@@ -231,6 +231,27 @@ test('check warns when a frontend file fetches an unrouted path, without failing
   assert.doesNotMatch(stdout, /\/api\/health" — no route/);
 });
 
+test('fetch-path scanner handles line terminators, template exprs, escapes, and postfix ops', async (t) => {
+  const projectDir = await scaffold(t, {});
+  await writeFile(
+    join(projectDir, 'public', 'edge.js'),
+    [
+      '// line comment ends at U+2028\u2028fetch("/api/after-ls");',
+      'const tmpl = `${fetch("/api/in-template-expr")}`;',
+      'const esc = fetch("/api/\\u0068ealth");',
+      'let n = 4; const ratio = n++ / 2; fetch("/api/after-postfix");',
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check'], { cwd: projectDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  assert.match(stdout, /warn: public\/edge\.js fetches "\/api\/after-ls" — no route serves it/);
+  assert.match(stdout, /warn: public\/edge\.js fetches "\/api\/in-template-expr" — no route serves it/);
+  assert.match(stdout, /warn: public\/edge\.js fetches "\/api\/after-postfix" — no route serves it/);
+  assert.doesNotMatch(stdout, /u0068ealth/);
+  assert.doesNotMatch(stdout, /\/api\/health" — no route/);
+});
+
 // The silence side of the same check: when the route scan cannot finish (a
 // crashing import), which paths serve is UNKNOWN — the warn must stay quiet
 // rather than guess. The verdict header must still print: a served:null that

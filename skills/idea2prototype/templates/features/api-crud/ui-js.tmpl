@@ -7,10 +7,17 @@ const input = document.querySelector('#create-input');
 const itemsEl = document.querySelector('#items');
 
 let latestRefresh = 0;
+let statusVersion = 0;
 let creating = false;
+
+function setStatus(message) {
+  statusVersion += 1;
+  statusEl.textContent = message;
+}
 
 async function refresh() {
   const request = ++latestRefresh;
+  const statusAtStart = statusVersion;
   try {
     // Static path, first page — the fetch-path check can verify it.
     const res = await fetch('/api/{{resource}}?limit=100');
@@ -18,10 +25,10 @@ async function refresh() {
     const items = await res.json();
     if (request !== latestRefresh) return;
     render(items);
-    statusEl.textContent = '';
+    if (statusVersion === statusAtStart) statusEl.textContent = '';
   } catch (err) {
     if (request !== latestRefresh) return;
-    statusEl.textContent = String(err?.message ?? err);
+    setStatus(String(err?.message ?? err));
   }
 }
 
@@ -42,12 +49,12 @@ function render(items) {
         try {
           const res = await fetch(`/api/{{resource}}/${item.id}`, { method: 'DELETE' });
           if (!res.ok) {
-            statusEl.textContent = `delete failed (${res.status})`;
+            setStatus(`delete failed (${res.status})`);
             return;
           }
           await refresh();
         } catch (err) {
-          statusEl.textContent = String(err?.message ?? err);
+          setStatus(String(err?.message ?? err));
         }
       });
       li.append(' ', del);
@@ -69,13 +76,13 @@ form.addEventListener('submit', async (event) => {
       body: JSON.stringify({ title: value }),
     });
     if (!res.ok) {
-      statusEl.textContent = `create failed (${res.status})`;
+      setStatus(`create failed (${res.status})`);
       return;
     }
-    input.value = '';
+    if (input.value.trim() === value) input.value = '';
     await refresh();
   } catch (err) {
-    statusEl.textContent = String(err?.message ?? err);
+    setStatus(String(err?.message ?? err));
   } finally {
     creating = false;
   }
