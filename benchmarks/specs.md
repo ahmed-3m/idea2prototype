@@ -46,6 +46,22 @@ This file is the pre-registered protocol. Write judge rubrics **before** running
 | 9 | Habit tracker web app: 7-day grid per habit, toggle cells, persisted |
 | 10 | Word counter CLI: `count <file>` → words, lines, top-5 words |
 
+### Multi-entity product specs (pre-registered for #110 — pending campaign)
+
+Specs 1–10 are 100–300 LOC single-entity apps. Specs 11–13 add multi-entity data models, cross-entity invariants, and authentication so future campaigns test realistic MVP scope. Each has a pre-registered 5-criterion binary rubric under `benchmarks/rubrics/` and a zero-dependency behavioral judge under `benchmarks/` (never shown to build agents).
+
+| # | Spec | Rubric & judge |
+|---|---|---|
+| 11 | Clinic booking web app: staff authentication (register/login/logout), staff create/close appointment slots, public list of open slots, patients book a slot (double-booking rejected), staff cancel/view bookings, persisted across restart | `benchmarks/rubrics/spec11.md`, `benchmarks/judge-spec11.mjs` |
+| 12 | Small marketplace API: user authentication, sellers create/update/delete listings with price/stock/category, buyers browse/filter listings and place orders (stock decremented, insufficient stock and self-purchase rejected), order history, persisted across restart | `benchmarks/rubrics/spec12.md`, `benchmarks/judge-spec12.mjs` |
+| 13 | Team task tracker web app: member authentication, create projects, add/update/delete tasks scoped to a project with status/priority filters, post comments on tasks, reject anonymous writes, persisted across restart | `benchmarks/rubrics/spec13.md`, `benchmarks/judge-spec13.mjs` |
+
+**Multi-model, fresh-session campaign requirements (refs #110):**
+- Run **3 reps per arm** per spec in **fresh sessions** (no warmed builders) across **≥ 2 models/hosts** (3 × 2 × 3 × 2 = 36 runs for specs 11–13).
+- Record exact `inputTokens` and `outputTokens` from the host's usage report (do not substitute estimates or leave `n/a` when reporting RQ1).
+- Archive one `run.json` per run under `benchmarks/runs/<date>-spec<N>-<arm>-r<rep>-<model>/` with fields: `spec`, `arm`, `rep`, `host`, `modelId`, `freshSession` (`true`), `startedAt`, `finishedAt`, `wallClockSec`, `inputTokens`, `outputTokens`, `turns`, `verifierStatus`, `judgeScore`, `depsAdded`, `notes`.
+- Report per-spec paired medians and IQR across reps before drawing aggregate conclusions.
+
 ## Judging (after the agent says DONE)
 
 Two independent layers, applied **identically to both arms**:
