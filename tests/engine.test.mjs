@@ -20,7 +20,7 @@ const i2p = (args, opts = {}) => run(process.execPath, [SCRIPT, ...args], { time
 
 // Scaffold a throwaway project (auto-cleaned via t.after) and return its dir.
 // Every scaffold-based test goes through this so the ritual exists once.
-async function scaffold(t, { template = 'web', name, idea, feature, resource } = {}) {
+async function scaffold(t, { template = 'web', name, idea, feature, resource, extraArgs = [] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'i2p-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   await i2p([
@@ -30,7 +30,7 @@ async function scaffold(t, { template = 'web', name, idea, feature, resource } =
   ], { cwd: dir });
   const projectDir = join(dir, 'app');
   if (feature) {
-    await i2p(['add', feature, ...(resource ? ['--resource', resource] : [])], { cwd: projectDir });
+    await i2p(['add', feature, ...(resource ? ['--resource', resource] : []), ...extraArgs], { cwd: projectDir });
   }
   return projectDir;
 }
@@ -118,7 +118,166 @@ test('add api-crud keeps the web project green', async (t) => {
   const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /6 tests passed/); // 3 web + 3 crud (roundtrip, server-owned ids, validation)
+  assert.match(stdout, /8 tests passed/); // 3 web + 5 crud (roundtrip, server-owned ids, validation, paging/filters, PATCH/updatedAt)
+});
+
+// #107: the list caps ?limit= at 100 so one request can never page unbounded
+// data. With a handful of items the cap is unobservable, so the store is
+// seeded directly with 101 rows and the GET handler is invoked in a CHILD
+// process — the route resolves I2P_DATA_DIR at import time, and the child
+// keeps that env mutation out of this runner's process.
+test('api-crud caps ?limit= at 100; limit=0/absent/invalid mean no limit', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'items' });
+  const dataDir = await mkdtemp(join(tmpdir(), 'i2p-cap-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  await writeFile(join(dataDir, 'items.json'), JSON.stringify(
+    Array.from({ length: 101 }, (_, i) => ({ id: `row-${i}`, title: `row ${i}`, createdAt: '2026-01-01T00:00:00.000Z' })),
+  ));
+  const probe = await mkdtemp(join(tmpdir(), 'i2p-probe-'));
+  t.after(() => rm(probe, { recursive: true, force: true }));
+  const probePath = join(probe, 'cap-probe.mjs');
+  await writeFile(probePath, [
+    "import { join } from 'node:path';",
+    "import { pathToFileURL } from 'node:url';",
+    'const projectDir = process.argv[2];',
+    'const dataDir = process.argv[3];',
+    'process.env.I2P_DATA_DIR = dataDir;',
+    "const routes = (await import(pathToFileURL(join(projectDir, 'routes', 'items.mjs')).href)).default;",
+    "const list = routes.find((r) => r.path === '/api/items');",
+    'const get = async (qs) => (await list.methods.GET({ url: new URL(`http://x/api/items${qs}`) }))[1].length;',
+    'console.log(JSON.stringify({',
+    "  limit101: await get('?limit=101'),",
+    "  limit500: await get('?limit=500'),",
+    "  window: await get('?limit=3&offset=99'),",
+    "  plain: await get(''),",
+    "  limit0: await get('?limit=0'),",
+    "  badLimit: await get('?limit=abc'),",
+    "  negOffset: await get('?offset=-5'),",
+    '}));',
+    '',
+  ].join('\n'));
+  const { stdout } = await run(process.execPath, [probePath, projectDir, dataDir]);
+  assert.deepEqual(JSON.parse(stdout), {
+    limit101: 100, // the cap
+    limit500: 100, // oversized asks cap, never error
+    window: 2, // slice(99, 102) of 101 rows
+    plain: 101, // no params — full list
+    limit0: 101, // limit=0 means no limit, not an empty page
+    badLimit: 101, // unparseable limit degrades to the full list
+    negOffset: 101, // negative offset clamps to 0
+  });
+});
+
+// #105: --ui ships a list/create/delete view wired to the API, and the
+// fetch-path check stays silent because every literal fetch targets a served
+// route (or the interpolated DELETE, which is out of scope by design).
+test('add api-crud --ui ships a wired view and stays warn-free', async (t) => {
+  const projectDir = await scaffold(t, { name: 'Cost $& App', feature: 'api-crud', resource: 'todos', extraArgs: ['--ui'] });
+  assert.ok(existsSync(join(projectDir, 'public', 'todos.html')), 'the UI page must exist');
+  assert.ok(existsSync(join(projectDir, 'public', 'todos-ui.js')), 'the UI script must exist');
+  const { stdout } = await i2p(['check'], { cwd: projectDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  assert.match(stdout, /8 tests passed/);
+  assert.doesNotMatch(stdout, /warn:/);
+  const page = await readFile(join(projectDir, 'public', 'todos.html'), 'utf8');
+  assert.match(page, /todos-ui\.js/, 'the page loads its script');
+  // The title ships the project's literal name — including `$&` — never a placeholder or substitution.
+  assert.match(page, /<title>todos — Cost \$& App<\/title>/, 'the title keeps dollar patterns literal');
+  assert.doesNotMatch(page, /\{\{name\}\}/);
+});
+
+test('add api-crud --ui refuses the api template and foreign features', async (t) => {
+  const apiDir = await scaffold(t, { template: 'api' });
+  await assert.rejects(
+    i2p(['add', 'api-crud', '--resource', 'todos', '--ui'], { cwd: apiDir }),
+    (err) => /--ui needs the web template \(this project: api\) — the api template serves no static files/.test(err.stderr),
+  );
+  const webDir = await scaffold(t, {});
+  await assert.rejects(
+    i2p(['add', 'auth-local', '--ui'], { cwd: webDir }),
+    (err) => /--ui applies only to api-crud/.test(err.stderr),
+  );
+});
+
+// #105: the fetch-path check — a literal /api/... fetch no route serves is a
+// warn on the PASSing syntax step; served routes (and the server's own
+// /api/health, and interpolated paths) stay silent.
+test('check warns when a frontend file fetches an unrouted path, without failing', async (t) => {
+  const projectDir = await scaffold(t, {});
+  await writeFile(
+    join(projectDir, 'public', 'rogue.js'),
+    [
+      'const x = fetch("/api/nope");',
+      'const ws = fetch ("/api/spaced");',
+      '// fetch("/api/in-line-comment");',
+      '/* fetch("/api/in-block-comment"); */',
+      'const ex = "fetch(\'/api/in-string\')";',
+      'const y = fetch(`/api/todos/${x}`);',
+      'const z = fetch("/api/health");',
+      'const w = fetch("/api/todos/" + id);',
+      'const wc = fetch("/api/concat-comment/" /* join */ + id);',
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check'], { cwd: projectDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  assert.match(stdout, /warn: public\/rogue\.js fetches "\/api\/nope" — no route serves it/);
+  assert.match(stdout, /warn: public\/rogue\.js fetches "\/api\/spaced" — no route serves it/);
+  assert.doesNotMatch(stdout, /\/api\/in-line-comment/);
+  assert.doesNotMatch(stdout, /\/api\/in-block-comment/);
+  assert.doesNotMatch(stdout, /\/api\/in-string/);
+  assert.doesNotMatch(stdout, /\/api\/todos/);
+  assert.doesNotMatch(stdout, /\/api\/concat-comment/);
+  assert.doesNotMatch(stdout, /\/api\/health" — no route/);
+});
+
+test('fetch-path scanner handles line terminators, template exprs, escapes, and postfix ops', async (t) => {
+  const projectDir = await scaffold(t, {});
+  await writeFile(
+    join(projectDir, 'public', 'edge.js'),
+    [
+      '// line comment ends at U+2028\u2028fetch("/api/after-ls");',
+      'const tmpl = `${fetch("/api/in-template-expr")}`;',
+      'const esc = fetch("/api/\\u0068ealth");',
+      'let n = 4; const ratio = n++ / 2; fetch("/api/after-postfix");',
+      '',
+    ].join('\n'),
+  );
+  const { stdout } = await i2p(['check'], { cwd: projectDir });
+  assert.match(stdout, /PASS \(3\/3 passed\)/);
+  assert.match(stdout, /warn: public\/edge\.js fetches "\/api\/after-ls" — no route serves it/);
+  assert.match(stdout, /warn: public\/edge\.js fetches "\/api\/in-template-expr" — no route serves it/);
+  assert.match(stdout, /warn: public\/edge\.js fetches "\/api\/after-postfix" — no route serves it/);
+  assert.doesNotMatch(stdout, /u0068ealth/);
+  assert.doesNotMatch(stdout, /\/api\/health" — no route/);
+});
+
+// The silence side of the same check: when the route scan cannot finish (a
+// crashing import), which paths serve is UNKNOWN — the warn must stay quiet
+// rather than guess. The verdict header must still print: a served:null that
+// reached the warn pass would throw before any verdict line.
+test('check stays silent about fetch paths when the route scan cannot finish', async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  await writeFile(join(projectDir, 'routes', 'boom.mjs'), "process.exit(9);\nexport default { path: '/api/boom', methods: {} };\n");
+  await writeFile(join(projectDir, 'public', 'rogue.js'), 'fetch("/api/nope");\n');
+  const err = await i2p(['check'], { cwd: projectDir }).then(() => null, (e) => e);
+  assert.ok(err, 'the crashing route must fail the syntax step');
+  assert.match(err.stdout, /Idea2Prototype check — FAIL/);
+  assert.match(err.stdout, /routes\/boom\.mjs: import failed/);
+  assert.doesNotMatch(err.stdout, /fetches "\//, 'an unfinished scan must not guess about served paths');
+});
+
+// Warns ride on the PASSing syntax step only: a failing step must stay clean
+// of them (the rogue fetch below is real, but syntax is already broken).
+test('fetch-path warns appear only on a passing syntax step', async (t) => {
+  const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'todos' });
+  await writeFile(join(projectDir, 'public', 'rogue.js'), 'fetch("/api/nope");\n');
+  await writeFile(join(projectDir, 'public', 'app.js'), 'function broken( {\n');
+  const err = await i2p(['check'], { cwd: projectDir }).then(() => null, (e) => e);
+  assert.ok(err, 'the broken frontend must fail the syntax step');
+  assert.match(err.stdout, /syntax\s+FAIL/);
+  assert.doesNotMatch(err.stdout, /warn:/, 'no fetch warns on a failing step');
 });
 
 // Review finding 1: a CRUD resource over another feature's store or route is
@@ -740,7 +899,7 @@ test('stacking multiple features keeps the project green', async (t) => {
   await i2p(['add', 'rate-limit'], { cwd: projectDir });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /25 tests passed/); // 3 web + 13 auth + 3+3 crud + 3 rate-limit
+  assert.match(stdout, /29 tests passed/); // 3 web + 13 auth + 5+5 crud (posts, comments) + 3 rate-limit
 });
 
 // Executes the SKILL.md "Composing features" worked example literally:
@@ -754,7 +913,16 @@ test('documented auth x crud composition works end to end', async (t) => {
   // Step 1-2 of the docs: wrap the generated POST with requireAuth + stamp author.
   const routePath = join(projectDir, 'routes', 'posts.mjs');
   let route = await readFile(routePath, 'utf8');
-  assert.match(route, /POST: async \(\{ body \}\) => \{/); // guard: template shape changed
+  // Assert every replacement anchor up front — a replace that silently no-ops
+  // makes this test debug the composed app's behavior instead of naming the
+  // template drift (#119 CI round 1: the create line moved to ...fields after
+  // the updatedAt strip, the stamp replace no-opped, and only the composed
+  // project's own protected-posts test went red).
+  assert.match(route, /import \{ randomUUID \} from 'node:crypto';/);
+  assert.match(route, /POST: async \(\{ body \}\) => \{/);
+  assert.match(route, /const \{ updatedAt, \.\.\.fields \} = body;/);
+  assert.match(route, /const item = \{ \.\.\.fields, id: randomUUID\(\), createdAt: new Date\(\)\.toISOString\(\) \};/);
+  assert.match(route, /return \[201, item\];\r?\n      \},/);
   route = route
     .replace(
       "import { randomUUID } from 'node:crypto';",
@@ -762,8 +930,8 @@ test('documented auth x crud composition works end to end', async (t) => {
     )
     .replace('POST: async ({ body }) => {', 'POST: requireAuth(async ({ body, user }) => {')
     .replace(
-      'const item = { ...body, id: randomUUID(), createdAt: new Date().toISOString() };',
-      'const item = { ...body, id: randomUUID(), createdAt: new Date().toISOString(), author: user.username };',
+      'const item = { ...fields, id: randomUUID(), createdAt: new Date().toISOString() };',
+      'const item = { ...fields, id: randomUUID(), createdAt: new Date().toISOString(), author: user.username };',
     )
     .replace(/return \[201, item\];\r?\n      \},/, 'return [201, item];\n      }),');
   await writeFile(routePath, route);
@@ -2375,8 +2543,8 @@ test('test files run serially — a later test file sees an earlier one\'s store
   );
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  // web template (3) + generated CRUD (3) + seed + observe
-  assert.match(stdout, /8 tests passed/);
+  // web template (3) + generated CRUD (5) + seed + observe
+  assert.match(stdout, /10 tests passed/);
 });
 
 // `i2p check my-app` from the parent dir is the first command a fresh agent

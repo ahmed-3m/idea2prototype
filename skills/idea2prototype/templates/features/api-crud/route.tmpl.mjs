@@ -95,17 +95,64 @@ function requireObject(body) {
   return null;
 }
 
+// #107: the merge both write methods share — a shallow merge (PATCH
+// semantics): fields the body omits stay, fields it sends replace, id and
+// createdAt are server-owned, and every write stamps updatedAt.
+async function mergeInto(params, body) {
+  const list = await load();
+  const index = list.findIndex((x) => x.id === params.id);
+  if (index === -1) return [404, { error: 'not found' }];
+  const updated = {
+    ...list[index],
+    ...body,
+    id: list[index].id,
+    createdAt: list[index].createdAt,
+    updatedAt: new Date().toISOString(),
+  };
+  list[index] = updated;
+  await persist();
+  return [200, updated];
+}
+
+function fieldEquals(item, key, value) {
+  if (item == null || typeof item !== 'object' || !Object.hasOwn(item, key)) return false;
+  try {
+    return String(item[key]) === value;
+  } catch {
+    return false;
+  }
+}
+
 export default [
   {
     path: '/api/{{resource}}',
     methods: {
-      GET: async () => [200, await load()],
+      GET: async ({ url }) => {
+        let items = await load();
+        // Equality filters (#107): every query param except limit/offset must
+        // match, compared as strings — ?tag=x, ?done=false, ?seats=2. A filter
+        // on a field no item carries yields an empty page, not everything.
+        for (const [key, value] of url.searchParams) {
+          if (key === 'limit' || key === 'offset') continue;
+          items = items.filter((x) => fieldEquals(x, key, value));
+        }
+        // Pagination (#107): absent params keep the full list; a limit is
+        // capped at 100 so one request can never page unbounded data.
+        const limitWanted = Number(url.searchParams.get('limit'));
+        const offsetWanted = Number(url.searchParams.get('offset'));
+        const limit = !Number.isNaN(limitWanted) && limitWanted >= 1 ? Math.min(Math.trunc(limitWanted), 100) : items.length;
+        const offset = !Number.isNaN(offsetWanted) && offsetWanted > 0 ? Math.trunc(offsetWanted) : 0;
+        return [200, items.slice(offset, offset + limit)];
+      },
       POST: async ({ body }) => {
         const bad = requireObject(body);
         if (bad) return bad;
         // body first: the server owns id + createdAt — a client-sent id would
-        // otherwise duplicate (or shadow) an existing item
-        const item = { ...body, id: randomUUID(), createdAt: new Date().toISOString() };
+        // otherwise duplicate (or shadow) an existing item. updatedAt is the
+        // server's too (mergeInto stamps it on every write), so a client's is
+        // stripped here rather than surviving to forge the record's history.
+        const { updatedAt, ...fields } = body;
+        const item = { ...fields, id: randomUUID(), createdAt: new Date().toISOString() };
         (await load()).push(item);
         await persist();
         return [201, item];
@@ -119,15 +166,17 @@ export default [
         const item = (await load()).find((x) => x.id === params.id);
         return item ? [200, item] : [404, { error: 'not found' }];
       },
+      // PUT and PATCH are the same shallow merge (#107) — documented as such.
+      // If you need replace semantics, replace the whole item explicitly.
       PUT: async ({ params, body }) => {
         const bad = requireObject(body);
         if (bad) return bad;
-        const list = await load();
-        const index = list.findIndex((x) => x.id === params.id);
-        if (index === -1) return [404, { error: 'not found' }];
-        list[index] = { ...list[index], ...body, id: list[index].id, createdAt: list[index].createdAt };
-        await persist();
-        return [200, list[index]];
+        return mergeInto(params, body);
+      },
+      PATCH: async ({ params, body }) => {
+        const bad = requireObject(body);
+        if (bad) return bad;
+        return mergeInto(params, body);
       },
       DELETE: async ({ params }) => {
         const list = await load();

@@ -1,0 +1,91 @@
+// UI for /api/{{resource}} — the fetch → render loop with zero dependencies.
+// Keep this file small; adapt the rendered fields and the create payload to
+// your resource. The backend stays the source of truth.
+const statusEl = document.querySelector('#status');
+const form = document.querySelector('#create-form');
+const input = document.querySelector('#create-input');
+const itemsEl = document.querySelector('#items');
+
+let latestRefresh = 0;
+let statusVersion = 0;
+let creating = false;
+
+function setStatus(message) {
+  statusVersion += 1;
+  statusEl.textContent = message;
+}
+
+async function refresh() {
+  const request = ++latestRefresh;
+  const statusAtStart = statusVersion;
+  try {
+    // Static path, first page — the fetch-path check can verify it.
+    const res = await fetch('/api/{{resource}}?limit=100');
+    if (!res.ok) throw new Error(`list failed (${res.status})`);
+    const items = await res.json();
+    if (request !== latestRefresh) return;
+    render(items);
+    if (statusVersion === statusAtStart) statusEl.textContent = '';
+  } catch (err) {
+    if (request !== latestRefresh) return;
+    setStatus(String(err?.message ?? err));
+  }
+}
+
+// One row per item: its own fields as text (id and timestamps last), plus a
+// delete button. Data comes from the server — never from local storage.
+function render(items) {
+  itemsEl.replaceChildren(
+    ...items.map((item) => {
+      const li = document.createElement('li');
+      const fields = Object.keys(item).filter((k) => k !== 'id');
+      li.textContent = fields.map((k) => `${k}: ${String(item[k])}`).join(' · ');
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = 'Delete';
+      // Dynamic path (depends on the row) — the fetch-path check skips
+      // template literals that interpolate.
+      del.addEventListener('click', async () => {
+        try {
+          const res = await fetch(`/api/{{resource}}/${item.id}`, { method: 'DELETE' });
+          if (!res.ok) {
+            setStatus(`delete failed (${res.status})`);
+            return;
+          }
+          await refresh();
+        } catch (err) {
+          setStatus(String(err?.message ?? err));
+        }
+      });
+      li.append(' ', del);
+      return li;
+    }),
+  );
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (creating) return;
+  const value = input.value.trim();
+  if (!value) return;
+  creating = true;
+  try {
+    const res = await fetch('/api/{{resource}}', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: value }),
+    });
+    if (!res.ok) {
+      setStatus(`create failed (${res.status})`);
+      return;
+    }
+    if (input.value.trim() === value) input.value = '';
+    await refresh();
+  } catch (err) {
+    setStatus(String(err?.message ?? err));
+  } finally {
+    creating = false;
+  }
+});
+
+refresh();
