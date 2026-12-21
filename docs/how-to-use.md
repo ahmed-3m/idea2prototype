@@ -87,7 +87,7 @@ Idea2Prototype app running at http://127.0.0.1:3000
 $ echo 'const x = {' >> routes/recipes.mjs && npm run check
 Idea2Prototype check — FAIL (0/3 passed)  [D:\...\recipe-box]
   syntax  FAIL  1/5 files invalid
-      D:\...\routes\recipes.mjs:136
+      D:\...\routes\recipes.mjs:136 — SyntaxError: Unexpected end of input
   tests   SKIP  skipped (syntax failed)
   boot    SKIP  skipped (syntax failed)
 exit_code=1
@@ -113,7 +113,7 @@ list [--json] / version                      what's available / engine version (
 
 Value flags accept both `--flag value` and `--flag=value`, and `--help` or `-h` after `new`, `add`, `check`, `doctor`, `verify`, `map` or `list` prints the usage.
 
-`check --json` shape (verified): `{"tool","version","scaffoldVersion","project","status","steps":[{"name","status","detail"}…]}`. A trailing `note  scaffolded by v..., engine v... — generated files may differ` is informational, never a failure.
+`check --json` shape (verified): `{"tool","version","scaffoldVersion","project","status","steps":[{"name","status","detail","notes?"}…]}` — failing/skipped steps **may carry** a `notes` array, one actionable line per finding (the same lines the text output prints; a step skipped for an earlier failure carries none). A trailing `note  scaffolded by v..., engine v... — generated files may differ` is informational, never a failure.
 
 ## Troubleshooting
 

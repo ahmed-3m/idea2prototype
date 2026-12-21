@@ -1453,7 +1453,13 @@ async function stepSyntax(projectDir, marker) {
   for (const file of serverFiles) {
     const res = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' });
     if (res.status !== 0) {
-      failures.push(firstMeaningfulLine(res.stderr || res.stdout));
+      // #103: node prints the location first and the reason ("SyntaxError: …")
+      // on a later line, after blank lines — carry both so the agent doesn't
+      // have to re-run node --check to see the actual message.
+      const text = res.stderr || res.stdout;
+      const where = firstMeaningfulLine(text);
+      const why = nodeErrorLine(text);
+      failures.push(clippedWithReason(where, why));
       const rel = relative(projectDir, file).split(sep).join('/');
       const base = /^routes\/([^/]+\.mjs)$/.exec(rel);
       if (base) routeParseFailed.add(base[1]);
@@ -1462,9 +1468,22 @@ async function stepSyntax(projectDir, marker) {
   for (const file of frontendFiles) {
     const source = (await readFile(file, 'utf8')).replace(/^\uFEFF/, '');
     const isModule = file.endsWith('.mjs');
-    if (!parsesClean(source, 'module') && (isModule || !parsesClean(source, 'commonjs'))) {
-      const rel = relative(projectDir, file).split(sep).join('/');
-      failures.push(`${rel}: does not parse as ${isModule ? 'an ES module' : 'ESM or classic script'}`);
+    const asModule = parseFailure(source, 'module');
+    if (!asModule.clean) {
+      // Same short-circuit as before: a script file gets the classic-script
+      // parse too, and passes when either grammar accepts it.
+      const decisive = isModule ? asModule : parseFailure(source, 'commonjs');
+      if (isModule || !decisive.clean) {
+        const rel = relative(projectDir, file).split(sep).join('/');
+        const kind = isModule ? 'an ES module' : 'ESM or classic script';
+        // The web template loads app.js as type="module", so the module
+        // parse's reason is the operative one — keep it first and carry the
+        // classic-script reason in parentheses when both grammars reject the
+        // file with different diagnostics (#103 review round 2).
+        const whys = [...new Set([asModule.why, decisive.why].filter(Boolean))];
+        const why = whys.length === 2 ? `${whys[0]} — (as a classic script: ${whys[1]})` : whys[0] ?? null;
+        failures.push(clippedWithReason(`${rel}: does not parse as ${kind}`, why));
+      }
     }
   }
   const total = serverFiles.length + frontendFiles.length;
@@ -1508,7 +1527,10 @@ async function stepSyntax(projectDir, marker) {
 // Browser JS can't take the plain `node --check <file>` path: an .js file
 // with import/export parses as CommonJS and "fails" on Node < 22. Parse via
 // stdin in BOTH modes instead — only code broken in each mode fails.
-function parsesClean(source, inputType) {
+// Frontend JS is never served by node, so the only parse check available is
+// asking node to check it as each grammar in turn. Returns clean plus the
+// reason node printed (#103) when it does not.
+function parseFailure(source, inputType) {
   const res = spawnSync(process.execPath, ['--check', `--input-type=${inputType}`], {
     input: source,
     encoding: 'utf8',
@@ -1518,7 +1540,9 @@ function parsesClean(source, inputType) {
     // a null status as failure, and so does this.
     maxBuffer: 16 * 1024 * 1024,
   });
-  return res.status === 0;
+  return res.status === 0
+    ? { clean: true, why: null }
+    : { clean: false, why: nodeErrorLine(res.stderr || res.stdout) };
 }
 
 // Test discovery for judge mode, mirroring `node --test`'s own default
@@ -1709,6 +1733,30 @@ async function stepTests(projectDir, syntaxPassed, runEnv = {}, marker = null) {
   // under it. The block says why: the test's own error, or the runner.
   const failuresTap = () => [...out.matchAll(/^not ok \d+ - (.+)\n((?: {2}[^\n]*\n)*)/gm)];
   const runnerDidIt = (block) => /^ {2}failureType: '(?:testTimeoutFailure|cancelledByParent)'$/m.test(block);
+  // The first line(s) of a failing entry's own error, from the YAML block the
+  // TAP reporter prints under `not ok`. Both shapes the runner uses:
+  //   error: 'user not found'     (single-quoted scalar)
+  //   error: |-                   (literal block, content indented 4)
+  //     Expected values to be strictly equal:
+  //     200 !== 401
+  // assert-style messages lead with a sentence and put the values on the next
+  // line, so join the first two non-empty lines (#103). A runner that prints
+  // no error field leaves the note at today's name-only form.
+  const failWhy = (block) => {
+    // Node's TAP writer picks the quote character: plain messages arrive as
+    // '…', messages containing an apostrophe as "…", and messages holding
+    // both quote kinds as `…` (verified: "can't find user", `can't "open" file`).
+    // U+2028/U+2029 are line terminators in JS's grammar yet arrive RAW inside
+    // the quoted scalar, where `.` never matches them — the capture takes any
+    // char except the real newlines instead, and the single-line note renders
+    // the survivors as plain spaces (#103 review round 2).
+    const scalar = /^ {2}error: (['"`])([^\n\r]*)\1\n/m.exec(block)?.[2];
+    if (scalar !== undefined) return scalar.trim().replace(/[\u2028\u2029]/g, ' ') || null;
+    const lit = /^ {2}error: \|-\n((?: {4}[^\n]*\n)+)/m.exec(block)?.[1];
+    if (!lit) return null;
+    const lines = lit.split('\n').map((l) => l.trim()).filter(Boolean);
+    return lines.length ? [lines[0], lines[1]].filter(Boolean).join(' ') : null;
+  };
   const passed = countTap(/^ok \d+ - (.+)$/gm);
   const failed = countTap(/^not ok \d+ - (.+)$/gm);
   // Real failures include both test failures AND top-level file crashes
@@ -1782,7 +1830,12 @@ async function stepTests(projectDir, syntaxPassed, runEnv = {}, marker = null) {
   // A file the runner timed out is a bound, not a failing test.
   const notes = failuresTap()
     .filter(([, name, block]) => !(timedOutFiles.includes(fileIndexOf(name)) && runnerDidIt(block)))
-    .map(([, name]) => name)
+    .map(([, name, block]) => {
+      const why = failWhy(block);
+      // #103: the note carried only the test's name — the agent had to re-run
+      // the suite to see the assertion. Append the error's first line(s).
+      return clippedWithReason(name, why);
+    })
     .slice(0, cut ? 2 : 3);
   const runnerError = /^# (Error:.*)$/m.exec(out)?.[1];
   if (runnerError) notes.unshift(runnerError);
@@ -2376,8 +2429,41 @@ function readdirSyncSafe(dir) {
 
 function firstMeaningfulLine(text) {
   if (!text) return '(no output)';
-  const line = text.split('\n').find((l) => l.trim().length > 0) ?? '(no output)';
+  // \r?\n: spawned stderr on Windows is CRLF, and a lone \r would end up in
+  // the middle of a composed note ("file:2\r — SyntaxError: …").
+  const line = text.split(/\r?\n/).find((l) => l.trim().length > 0) ?? '(no output)';
   return line.length > 200 ? `${line.slice(0, 197)}...` : line;
+}
+
+// The one-line reason node itself printed (e.g. "SyntaxError: Unexpected end
+// of input"), from a --check failure whose output puts the location (file:line)
+// first and the reason on a later line, after up to two blank lines (#103).
+// A file without a trailing newline makes node print the SOURCE line before
+// the diagnostic, and a source line can start with an error name too — real
+// diagnostics carry `Name: message`, so the colon after the name is what
+// separates them (#103 review round 2).
+function nodeErrorLine(text) {
+  return /^ *(?:SyntaxError|ReferenceError|TypeError|RangeError|EvalError|URIError|InternalError):.*$/m
+    .exec(text ?? '')?.[0]?.trim() ?? null;
+}
+
+// Notes print as single indented lines; composed notes keep the same cap
+// firstMeaningfulLine applies to its own.
+function clipped(text, max = 200) {
+  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
+// A location (or test name) that alone reaches the cap must not eat the error
+// reason it introduces — reserve room for the why, keep a truncated head for
+// context (#103 review finding: a 215-char path left a location-only note
+// with the SyntaxError silently gone).
+function clippedWithReason(head, why, max = 200) {
+  if (!why) return clipped(head, max);
+  const sep = ' — ';
+  if (head.length + sep.length + why.length <= max) return head + sep + why;
+  const headRoom = Math.max(head.length - (head.length + sep.length + why.length - max) - 3, 8);
+  const shortHead = head.length > headRoom ? `${head.slice(0, headRoom - 3)}...` : head;
+  return clipped(shortHead + sep + why, max);
 }
 
 function die(message) {
