@@ -1476,7 +1476,12 @@ async function stepSyntax(projectDir, marker) {
       if (isModule || !decisive.clean) {
         const rel = relative(projectDir, file).split(sep).join('/');
         const kind = isModule ? 'an ES module' : 'ESM or classic script';
-        const why = decisive.why ?? asModule.why;
+        // The web template loads app.js as type="module", so the module
+        // parse's reason is the operative one — keep it first and carry the
+        // classic-script reason in parentheses when both grammars reject the
+        // file with different diagnostics (#103 review round 2).
+        const whys = [...new Set([asModule.why, decisive.why].filter(Boolean))];
+        const why = whys.length === 2 ? `${whys[0]} — (as a classic script: ${whys[1]})` : whys[0] ?? null;
         failures.push(clippedWithReason(`${rel}: does not parse as ${kind}`, why));
       }
     }
@@ -1741,8 +1746,12 @@ async function stepTests(projectDir, syntaxPassed, runEnv = {}, marker = null) {
     // Node's TAP writer picks the quote character: plain messages arrive as
     // '…', messages containing an apostrophe as "…", and messages holding
     // both quote kinds as `…` (verified: "can't find user", `can't "open" file`).
-    const scalar = /^ {2}error: (['"`])(.*)\1\n/m.exec(block)?.[2];
-    if (scalar !== undefined) return scalar.trim() || null;
+    // U+2028/U+2029 are line terminators in JS's grammar yet arrive RAW inside
+    // the quoted scalar, where `.` never matches them — the capture takes any
+    // char except the real newlines instead, and the single-line note renders
+    // the survivors as plain spaces (#103 review round 2).
+    const scalar = /^ {2}error: (['"`])([^\n\r]*)\1\n/m.exec(block)?.[2];
+    if (scalar !== undefined) return scalar.trim().replace(/[\u2028\u2029]/g, ' ') || null;
     const lit = /^ {2}error: \|-\n((?: {4}[^\n]*\n)+)/m.exec(block)?.[1];
     if (!lit) return null;
     const lines = lit.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -2429,8 +2438,12 @@ function firstMeaningfulLine(text) {
 // The one-line reason node itself printed (e.g. "SyntaxError: Unexpected end
 // of input"), from a --check failure whose output puts the location (file:line)
 // first and the reason on a later line, after up to two blank lines (#103).
+// A file without a trailing newline makes node print the SOURCE line before
+// the diagnostic, and a source line can start with an error name too — real
+// diagnostics carry `Name: message`, so the colon after the name is what
+// separates them (#103 review round 2).
 function nodeErrorLine(text) {
-  return /^ *(?:SyntaxError|ReferenceError|TypeError|RangeError|EvalError|URIError|InternalError)\b.*$/m
+  return /^ *(?:SyntaxError|ReferenceError|TypeError|RangeError|EvalError|URIError|InternalError):.*$/m
     .exec(text ?? '')?.[0]?.trim() ?? null;
 }
 

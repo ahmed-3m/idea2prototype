@@ -939,6 +939,47 @@ test('syntax FAIL notes carry the actual SyntaxError message', { timeout: 180_00
   assert.match(front, /does not parse as ESM or classic script — SyntaxError: Unexpected end of input/);
 });
 
+// #103 review round 2: a file without a trailing newline makes node --check
+// print the SOURCE line before the diagnostic — a routes file holding just
+// `TypeError(` made the old word-boundary match pick that source line as the
+// reason. Real diagnostics carry `Name: message`, so requiring the colon keeps
+// the diagnostic the only match.
+test('a syntax note picks the diagnostic over a printed source line', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await mkdir(join(projectDir, 'routes'));
+  // No trailing newline on purpose — it is what makes node print the line.
+  await writeFile(join(projectDir, 'routes', 'typo.mjs'), 'TypeError(');
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  const note = syntax.notes.find((n) => /typo\.mjs/.test(n));
+  assert.ok(note, `notes: ${JSON.stringify(syntax.notes)}`);
+  assert.match(note, /typo\.mjs:\d+ — SyntaxError: Unexpected end of input/);
+  assert.doesNotMatch(note, /TypeError\(/);
+});
+
+// #103 review round 2: the web template loads app.js as type="module"
+// (templates/web/public/index.html), so the module parse's reason is the
+// operative one — but the note named only the classic-script `Cannot use
+// import statement outside a module` and dropped the module's `Unexpected end
+// of input`. Both are kept, module reason first.
+test('frontend notes keep the module reason when both grammars fail', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await writeFile(
+    join(projectDir, 'public', 'app.js'),
+    'import x from "./x.js";\nconst broken = ({',
+  );
+  const report = await checkJson(projectDir);
+  const syntax = stepNamed(report, 'syntax');
+  assert.equal(syntax.status, 'fail');
+  const note = syntax.notes.find((n) => /app\.js/.test(n));
+  assert.ok(note, `notes: ${JSON.stringify(syntax.notes)}`);
+  assert.match(
+    note,
+    /app\.js: does not parse as ESM or classic script — SyntaxError: Unexpected end of input — \(as a classic script: SyntaxError: Cannot use import statement outside a module\)/,
+  );
+});
+
 test('tests FAIL notes carry the first assertion line and thrown error messages', { timeout: 180_000 }, async (t) => {
   const projectDir = await scaffold(t, {});
   await writeFile(
@@ -994,6 +1035,31 @@ test('tests FAIL notes survive Node\'s double-quoted and backtick TAP scalars', 
   const both = tests.notes.find((n) => n.startsWith('both quotes case'));
   assert.ok(both, `notes: ${JSON.stringify(tests.notes)}`);
   assert.match(both, /both quotes case — can't "open" file/);
+});
+
+// #103 review round 2: U+2028/U+2029 are line terminators in JS's grammar but
+// Node's TAP writer keeps them raw inside the quoted scalar — where `.` never
+// matches them, so the capture never reached the closing quote and the message
+// silently vanished. The capture takes every char except the real newlines,
+// and the single-line note renders the separators as plain spaces.
+test('tests FAIL notes keep messages holding Unicode line separators', { timeout: 180_000 }, async (t) => {
+  const projectDir = await scaffold(t, {});
+  await writeFile(
+    join(projectDir, 'tests', 'separator.test.mjs'),
+    [
+      "import { test } from 'node:test';",
+      "test('separator case', () => {",
+      "  throw new Error('x\\u2028y');",
+      '});',
+      '',
+    ].join('\n'),
+  );
+  const report = await checkJson(projectDir);
+  const tests = stepNamed(report, 'tests');
+  assert.equal(tests.status, 'fail');
+  const note = tests.notes.find((n) => n.startsWith('separator case'));
+  assert.ok(note, `notes: ${JSON.stringify(tests.notes)}`);
+  assert.equal(note, 'separator case — x y');
 });
 
 // #103 review round 1: a location long enough to fill the 200-char note cap
