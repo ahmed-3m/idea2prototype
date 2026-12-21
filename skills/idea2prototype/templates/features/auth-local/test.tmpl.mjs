@@ -673,3 +673,47 @@ test('auth-local a stalled reset notifier does not block the account lock', asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// #106.2: @ and + are legal username characters so email-style logins work,
+// and the old 32-char ceiling is gone (254 covers real addresses).
+test('auth-local accepts email-style usernames end to end', async () => {
+  const app = await start(0);
+  const base = `http://127.0.0.1:${app.port}`;
+  const username = `alice+${Date.now().toString(36)}@mail.example.com`;
+  try {
+    const register = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'correct horse battery' }),
+    });
+    assert.equal(register.status, 201);
+
+    const login = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ username, password: 'correct horse battery' }),
+    });
+    assert.equal(login.status, 200);
+
+    const me = await fetch(`${base}/api/auth/me`, {
+      headers: { cookie: firstCookie(login) },
+    });
+    assert.equal(me.status, 200);
+    assert.equal((await me.json()).username, username);
+
+    // The character/length rules still reject what they should: a space and
+    // an over-limit username (255 > 254).
+    for (const bad of ['has space@x.com', 'x'.repeat(255)]) {
+      const rejected = await fetch(`${base}/api/auth/register`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ username: bad, password: 'correct horse battery' }),
+      });
+      assert.equal(rejected.status, 400, bad);
+      assert.equal((await rejected.json()).error, 'username must be 3-254 chars: letters, digits, _ . - @ +');
+    }
+  } finally {
+    await app.close();
+  }
+});
+

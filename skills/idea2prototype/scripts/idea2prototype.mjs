@@ -263,7 +263,7 @@ const FEATURES = {
       'tests/auth.test.mjs': 'test.tmpl.mjs',
     }),
     summary: () => [
-      'routes/auth.mjs   register/login/logout/me/password/reset — scrypt, revoked cookies, Secure on HTTPS',
+      'routes/auth.mjs   register/login/logout/me/password/reset — async scrypt, email usernames, revoked cookies, Secure on HTTPS',
       'tests/auth.test.mjs  session, logout revocation, HTTPS Secure cookie, password change + reset flows',
       'protect routes: import { requireAuth } from "./auth.mjs"',
     ],
@@ -476,6 +476,14 @@ async function addFeature(feature, def, opts) {
 
   SAY(`added ${feature}${opts.resource ? ` resource "${opts.resource}"` : ''}`);
   for (const line of def.summary(opts)) SAY(`  ${line}`);
+  // #106: auth-local's login is not rate-limited by default. When the two
+  // features meet — in either add order — say exactly where the wrapper goes.
+  if (
+    (feature === 'rate-limit' && marker.features.some((f) => f.name === 'auth-local'))
+    || (feature === 'auth-local' && marker.features.some((f) => f.name === 'rate-limit'))
+  ) {
+    SAY('  note: auth-local + rate-limit — wrap POST /api/auth/login and POST /api/auth/register with rateLimit() (login is not rate-limited by default)');
+  }
   SAY(`  verify: npm run check`);
 }
 

@@ -28,7 +28,7 @@ Commands:
 
 - `new <dir> --template web|api|cli|worker|library --name "..." --idea "..."` — scaffold a project. Its `npm run check` pins `npx -y @ahmed-3m/idea2prototype@<version> check` (portable; `--pin path` pins this engine file for offline use)
 - `add api-crud --resource <name>` — add a JSON-file CRUD resource + tests (web/api). Names another feature owns are refused (`users`, `auth`, `jobs`, `uploads`, `events`, `ping`, …) — e.g. use `members`, not `users`, next to `auth-local`
-- `add auth-local` — register/login/logout/me/password/reset accounts: scrypt hashes, HMAC-signed cookies (`Secure` on HTTPS), server-side logout revocation, password change + reset tokens (`setResetNotifier`), `requireAuth` helper (web/api)
+- `add auth-local` — register/login/logout/me/password/reset accounts: async scrypt hashes (event loop stays free), email-style usernames (`@` and `+`, 3-254 chars), HMAC-signed cookies (`Secure` on HTTPS), server-side logout revocation, password change + reset tokens (`setResetNotifier`), `requireAuth` helper; login is not rate-limited by default — wrap it with `rateLimit()` from `add rate-limit` (web/api)
 - `add upload` — multipart file uploads with fetch-back endpoint + tests (web/api)
 - `add rate-limit` — per-key fixed-window limiter: `rateLimit({ max, windowMs, keyFn })` wraps any handler, 429 + Retry-After + X-RateLimit-* headers, `GET /api/ping` demo (web/api)
 - `add cors` — Cross-Origin Resource Sharing: `cors({ origin, methods, credentials })` wraps any handler, answers OPTIONS preflights, stamps access-control-* headers, `GET /api/cors-ping` demo (web/api)
