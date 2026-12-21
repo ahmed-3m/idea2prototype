@@ -876,7 +876,16 @@ test('documented auth x crud composition works end to end', async (t) => {
   // Step 1-2 of the docs: wrap the generated POST with requireAuth + stamp author.
   const routePath = join(projectDir, 'routes', 'posts.mjs');
   let route = await readFile(routePath, 'utf8');
-  assert.match(route, /POST: async \(\{ body \}\) => \{/); // guard: template shape changed
+  // Assert every replacement anchor up front — a replace that silently no-ops
+  // makes this test debug the composed app's behavior instead of naming the
+  // template drift (#119 CI round 1: the create line moved to ...fields after
+  // the updatedAt strip, the stamp replace no-opped, and only the composed
+  // project's own protected-posts test went red).
+  assert.match(route, /import \{ randomUUID \} from 'node:crypto';/);
+  assert.match(route, /POST: async \(\{ body \}\) => \{/);
+  assert.match(route, /const \{ updatedAt, \.\.\.fields \} = body;/);
+  assert.match(route, /const item = \{ \.\.\.fields, id: randomUUID\(\), createdAt: new Date\(\)\.toISOString\(\) \};/);
+  assert.match(route, /return \[201, item\];\r?\n      \},/);
   route = route
     .replace(
       "import { randomUUID } from 'node:crypto';",
@@ -884,8 +893,8 @@ test('documented auth x crud composition works end to end', async (t) => {
     )
     .replace('POST: async ({ body }) => {', 'POST: requireAuth(async ({ body, user }) => {')
     .replace(
-      'const item = { ...body, id: randomUUID(), createdAt: new Date().toISOString() };',
-      'const item = { ...body, id: randomUUID(), createdAt: new Date().toISOString(), author: user.username };',
+      'const item = { ...fields, id: randomUUID(), createdAt: new Date().toISOString() };',
+      'const item = { ...fields, id: randomUUID(), createdAt: new Date().toISOString(), author: user.username };',
     )
     .replace(/return \[201, item\];\r?\n      \},/, 'return [201, item];\n      }),');
   await writeFile(routePath, route);

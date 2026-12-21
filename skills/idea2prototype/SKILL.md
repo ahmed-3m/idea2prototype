@@ -67,7 +67,8 @@ import { requireAuth } from './auth.mjs';
 POST: requireAuth(async ({ body, user }) => {
   const bad = requireObject(body);
   if (bad) return bad;
-  const item = { ...body, id: randomUUID(), createdAt: new Date().toISOString(), author: user.username };
+  const { updatedAt, ...fields } = body; // the strip ships with the template — keep it
+  const item = { ...fields, id: randomUUID(), createdAt: new Date().toISOString(), author: user.username };
   (await load()).push(item);
   await persist();
   return [201, item];
