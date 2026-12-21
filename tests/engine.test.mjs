@@ -172,7 +172,7 @@ test('api-crud caps ?limit= at 100; limit=0/absent/invalid mean no limit', async
 // fetch-path check stays silent because every literal fetch targets a served
 // route (or the interpolated DELETE, which is out of scope by design).
 test('add api-crud --ui ships a wired view and stays warn-free', async (t) => {
-  const projectDir = await scaffold(t, { feature: 'api-crud', resource: 'todos', extraArgs: ['--ui'] });
+  const projectDir = await scaffold(t, { name: 'Cost $& App', feature: 'api-crud', resource: 'todos', extraArgs: ['--ui'] });
   assert.ok(existsSync(join(projectDir, 'public', 'todos.html')), 'the UI page must exist');
   assert.ok(existsSync(join(projectDir, 'public', 'todos-ui.js')), 'the UI script must exist');
   const { stdout } = await i2p(['check'], { cwd: projectDir });
@@ -181,8 +181,8 @@ test('add api-crud --ui ships a wired view and stays warn-free', async (t) => {
   assert.doesNotMatch(stdout, /warn:/);
   const page = await readFile(join(projectDir, 'public', 'todos.html'), 'utf8');
   assert.match(page, /todos-ui\.js/, 'the page loads its script');
-  // The title ships the project's real name — never an unreplaced placeholder.
-  assert.match(page, /<title>todos — [^<{]+<\/title>/, 'the title names the resource and the project');
+  // The title ships the project's literal name — including `$&` — never a placeholder or substitution.
+  assert.match(page, /<title>todos — Cost \$& App<\/title>/, 'the title keeps dollar patterns literal');
   assert.doesNotMatch(page, /\{\{name\}\}/);
 });
 
@@ -206,12 +206,28 @@ test('check warns when a frontend file fetches an unrouted path, without failing
   const projectDir = await scaffold(t, {});
   await writeFile(
     join(projectDir, 'public', 'rogue.js'),
-    'const x = fetch("/api/nope");\nconst y = fetch(`/api/todos/${x}`);\nconst z = fetch("/api/health");\nconst w = fetch("/api/todos/" + id);\n',
+    [
+      'const x = fetch("/api/nope");',
+      'const ws = fetch ("/api/spaced");',
+      '// fetch("/api/in-line-comment");',
+      '/* fetch("/api/in-block-comment"); */',
+      'const ex = "fetch(\'/api/in-string\')";',
+      'const y = fetch(`/api/todos/${x}`);',
+      'const z = fetch("/api/health");',
+      'const w = fetch("/api/todos/" + id);',
+      'const wc = fetch("/api/concat-comment/" /* join */ + id);',
+      '',
+    ].join('\n'),
   );
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
   assert.match(stdout, /warn: public\/rogue\.js fetches "\/api\/nope" — no route serves it/);
+  assert.match(stdout, /warn: public\/rogue\.js fetches "\/api\/spaced" — no route serves it/);
+  assert.doesNotMatch(stdout, /\/api\/in-line-comment/);
+  assert.doesNotMatch(stdout, /\/api\/in-block-comment/);
+  assert.doesNotMatch(stdout, /\/api\/in-string/);
   assert.doesNotMatch(stdout, /\/api\/todos/);
+  assert.doesNotMatch(stdout, /\/api\/concat-comment/);
   assert.doesNotMatch(stdout, /\/api\/health" — no route/);
 });
 

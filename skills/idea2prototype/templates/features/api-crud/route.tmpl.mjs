@@ -102,15 +102,25 @@ async function mergeInto(params, body) {
   const list = await load();
   const index = list.findIndex((x) => x.id === params.id);
   if (index === -1) return [404, { error: 'not found' }];
-  list[index] = {
+  const updated = {
     ...list[index],
     ...body,
     id: list[index].id,
     createdAt: list[index].createdAt,
     updatedAt: new Date().toISOString(),
   };
+  list[index] = updated;
   await persist();
-  return [200, list[index]];
+  return [200, updated];
+}
+
+function fieldEquals(item, key, value) {
+  if (item == null || typeof item !== 'object' || !Object.hasOwn(item, key)) return false;
+  try {
+    return String(item[key]) === value;
+  } catch {
+    return false;
+  }
 }
 
 export default [
@@ -124,13 +134,13 @@ export default [
         // on a field no item carries yields an empty page, not everything.
         for (const [key, value] of url.searchParams) {
           if (key === 'limit' || key === 'offset') continue;
-          items = items.filter((x) => x != null && typeof x === 'object' && String(x[key]) === value);
+          items = items.filter((x) => fieldEquals(x, key, value));
         }
         // Pagination (#107): absent params keep the full list; a limit is
         // capped at 100 so one request can never page unbounded data.
         const limitWanted = Number(url.searchParams.get('limit'));
         const offsetWanted = Number(url.searchParams.get('offset'));
-        const limit = Number.isFinite(limitWanted) && limitWanted > 0 ? Math.min(Math.trunc(limitWanted), 100) : items.length;
+        const limit = Number.isFinite(limitWanted) && limitWanted >= 1 ? Math.min(Math.trunc(limitWanted), 100) : items.length;
         const offset = Number.isFinite(offsetWanted) && offsetWanted > 0 ? Math.trunc(offsetWanted) : 0;
         return [200, items.slice(offset, offset + limit)];
       },

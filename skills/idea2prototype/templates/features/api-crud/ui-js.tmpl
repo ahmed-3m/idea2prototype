@@ -6,14 +6,21 @@ const form = document.querySelector('#create-form');
 const input = document.querySelector('#create-input');
 const itemsEl = document.querySelector('#items');
 
+let latestRefresh = 0;
+let creating = false;
+
 async function refresh() {
+  const request = ++latestRefresh;
   try {
     // Static path, first page — the fetch-path check can verify it.
     const res = await fetch('/api/{{resource}}?limit=100');
     if (!res.ok) throw new Error(`list failed (${res.status})`);
-    render(await res.json());
+    const items = await res.json();
+    if (request !== latestRefresh) return;
+    render(items);
     statusEl.textContent = '';
   } catch (err) {
+    if (request !== latestRefresh) return;
     statusEl.textContent = String(err?.message ?? err);
   }
 }
@@ -32,8 +39,16 @@ function render(items) {
       // Dynamic path (depends on the row) — the fetch-path check skips
       // template literals that interpolate.
       del.addEventListener('click', async () => {
-        await fetch(`/api/{{resource}}/${item.id}`, { method: 'DELETE' });
-        await refresh();
+        try {
+          const res = await fetch(`/api/{{resource}}/${item.id}`, { method: 'DELETE' });
+          if (!res.ok) {
+            statusEl.textContent = `delete failed (${res.status})`;
+            return;
+          }
+          await refresh();
+        } catch (err) {
+          statusEl.textContent = String(err?.message ?? err);
+        }
       });
       li.append(' ', del);
       return li;
@@ -43,19 +58,27 @@ function render(items) {
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (creating) return;
   const value = input.value.trim();
   if (!value) return;
-  const res = await fetch('/api/{{resource}}', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ title: value }),
-  });
-  if (!res.ok) {
-    statusEl.textContent = `create failed (${res.status})`;
-    return;
+  creating = true;
+  try {
+    const res = await fetch('/api/{{resource}}', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: value }),
+    });
+    if (!res.ok) {
+      statusEl.textContent = `create failed (${res.status})`;
+      return;
+    }
+    input.value = '';
+    await refresh();
+  } catch (err) {
+    statusEl.textContent = String(err?.message ?? err);
+  } finally {
+    creating = false;
   }
-  input.value = '';
-  await refresh();
 });
 
 refresh();

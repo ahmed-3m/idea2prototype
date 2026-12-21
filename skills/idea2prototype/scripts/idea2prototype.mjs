@@ -485,8 +485,8 @@ async function addFeature(feature, def, opts) {
       join(process.cwd(), dest),
       // {{name}} is the project's own name from the marker — the --ui page
       // title carries it, and leaving the placeholder unreplaced shipped the
-      // braces into the served page.
-      tmpl.replaceAll('{{resource}}', opts.resource ?? '').replaceAll('{{name}}', marker.name ?? ''),
+      // braces into the served page. Callbacks keep `$&` / `$'` literal.
+      tmpl.replaceAll('{{resource}}', () => opts.resource ?? '').replaceAll('{{name}}', () => marker.name ?? ''),
     );
   }
 
@@ -1601,6 +1601,119 @@ function parseFailure(source, inputType) {
     : { clean: false, why: nodeErrorLine(res.stderr || res.stdout) };
 }
 
+// Lexical helper for fetchPathWarns: returns static quoted first-argument
+// strings of bare `fetch(...)` calls while skipping comments, strings,
+// templates, regex literals, property accesses (`obj.fetch(...)`), and
+// concatenated paths (`fetch('/api/' /* c */ + id)`).
+function scanFetchLiterals(src) {
+  const found = [];
+  const skipWsAndComments = (pos) => {
+    let i = pos;
+    while (i < src.length) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (/\s/.test(ch)) {
+        i++;
+      } else if (ch === '/' && next === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+      } else if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+        i += 2;
+      } else {
+        break;
+      }
+    }
+    return i;
+  };
+  let prevNonTrivia = '';
+  let regexAllowed = true;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (/\s/.test(ch)) continue;
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    if (ch === '/' && regexAllowed) {
+      i++;
+      let inClass = false;
+      while (i < src.length && src[i] !== '\n') {
+        if (src[i] === '\\' && i + 1 < src.length && src[i + 1] !== '\n') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '[') inClass = true;
+        else if (src[i] === ']') inClass = false;
+        else if (src[i] === '/' && !inClass) break;
+        i++;
+      }
+      prevNonTrivia = '/';
+      regexAllowed = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      while (i < src.length && src[i] !== q) {
+        if (src[i] === '\\') i++;
+        i++;
+      }
+      prevNonTrivia = q;
+      regexAllowed = false;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[A-Za-z0-9_$]/.test(src[end])) end++;
+      const word = src.slice(i, end);
+      if (word === 'fetch' && prevNonTrivia !== '.') {
+        const paren = skipWsAndComments(end);
+        if (src[paren] === '(') {
+          const qPos = skipWsAndComments(paren + 1);
+          const q = src[qPos];
+          if (q === "'" || q === '"' || q === '`') {
+            let j = qPos + 1;
+            let raw = '';
+            let escaped = false;
+            while (j < src.length && (src[j] !== q || escaped)) {
+              if (escaped) {
+                raw += src[j];
+                escaped = false;
+              } else if (src[j] === '\\') {
+                escaped = true;
+              } else {
+                raw += src[j];
+              }
+              j++;
+            }
+            if (src[j] === q) {
+              const after = skipWsAndComments(j + 1);
+              if (src[after] !== '+' && src[after] !== '`') {
+                found.push(raw);
+              }
+            }
+          }
+        }
+      }
+      prevNonTrivia = word;
+      regexAllowed = REGEX_KEYWORDS.has(word);
+      i = end - 1;
+      continue;
+    }
+    prevNonTrivia = ch;
+    regexAllowed = '([{:;,=!?&|+-*%^~<>'.includes(ch);
+  }
+  return found;
+}
+
 // #105: warn — never fail — when a frontend file fetches a literal /api/...
 // path that no route serves. Only static strings starting /api/ are judged:
 // template literals that interpolate (`/api/x/${id}`), relative and absolute
@@ -1613,12 +1726,7 @@ async function fetchPathWarns(projectDir, frontendFiles, served) {
     if (!file.endsWith('.js') && !file.endsWith('.mjs')) continue;
     const rel = relative(projectDir, file).split(sep).join('/');
     const source = await readFile(file, 'utf8');
-    for (const match of source.matchAll(/fetch\(\s*(['"`])([^'"`]+)\1/g)) {
-      const raw = match[2];
-      // A closing quote followed by + (or another literal) is concatenation —
-      // the matched string is only part of the path, so there is nothing
-      // statically resolveable to warn about.
-      if (/^\s*[+`]/.test(source.slice(match.index + match[0].length))) continue;
+    for (const raw of scanFetchLiterals(source)) {
       if (!raw.startsWith('/api/')) continue;
       if (raw.includes('${')) continue; // interpolated — cannot be resolved statically
       const path = raw.split(/[?#]/)[0];

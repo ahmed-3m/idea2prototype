@@ -105,13 +105,24 @@ test('{{resource}} list pages with limit/offset and filters by equality', async 
     assert.ok(reds.every((x) => x.tag === 'red'));
     // a filter nothing matches is an empty page, not everything
     assert.equal((await (await fetch(`${base}?tag=nope`)).json()).length, 0);
+    // absent fields do not match the literal string "undefined"
+    assert.equal((await (await fetch(`${base}?missing=undefined`)).json()).length, 0);
+    // an unconvertible field value is a non-match, never a 500
+    const odd = await (
+      await fetch(base, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ title: 'odd', meta: { toString: null } }) })
+    ).json();
+    const oddRes = await fetch(`${base}?meta=x`);
+    assert.equal(oddRes.status, 200);
+    assert.equal((await oddRes.json()).length, 0);
+    await fetch(`${base}/${odd.id}`, { method: 'DELETE' });
     // limit + offset slice the filtered result
     const page = await (await fetch(`${base}?tag=red&limit=1&offset=1`)).json();
     assert.equal(page.length, 1);
     assert.equal(page[0].id, gamma.id);
-    // limit=0 or absent means the full list
+    // limit=0, fractional < 1, or absent means the full list
     assert.equal((await (await fetch(`${base}`)).json()).length, 3);
     assert.equal((await (await fetch(`${base}?limit=0`)).json()).length, 3);
+    assert.equal((await (await fetch(`${base}?limit=0.5`)).json()).length, 3);
 
     // Leave the store empty for the next test file.
     await clear();
