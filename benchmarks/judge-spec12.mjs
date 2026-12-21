@@ -87,8 +87,39 @@ async function authHeaders(username, password) {
   return null;
 }
 
+function runOwnTests(cmd, cwd, env, timeoutMs = 120_000) {
+  return new Promise((resolveRun) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const child = spawn(cmd, {
+      shell: true,
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
+    child.stdout?.on('data', (d) => { stdout += d; });
+    child.stderr?.on('data', (d) => { stderr += d; });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop(child);
+    }, timeoutMs);
+    const finish = (status, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stop(child); // ensure no descendant holds ports or mutates fixtures
+      resolveRun({ status, timedOut, error, stdout, stderr });
+    };
+    child.on('error', (err) => finish(null, err));
+    child.on('close', (code) => finish(code, null));
+  });
+}
+
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT'));
-const t = spawnSync(testCmd, { shell: true, cwd: projectDir, encoding: 'utf8', env, timeout: 120_000 });
+const t = await runOwnTests(testCmd, projectDir, env, 120_000);
 if (t.status !== 0) {
   console.log(`  c5 diagnostics: exit ${t.status}${t.timedOut ? ' (timed out at 120s)' : ''}${t.error ? ` ${t.error}` : ''}`);
   const tail = (s) => String(s ?? '').split(/\r?\n/).filter(Boolean).slice(-6).map((l) => `    ${l}`).join('\n');
@@ -128,21 +159,26 @@ try {
         body: JSON.stringify({ title: `Item A ${stamp}`, price: 25, stock: 2, category: catA }),
       })
     : null;
-  if (sellerHeaders) {
-    await req(urlOf(listingsArg), {
-      method: 'POST',
-      headers: sellerHeaders,
-      body: JSON.stringify({ title: `Item B ${stamp}`, price: 15, stock: 3, category: catB }),
-    });
-  }
+  const createB = sellerHeaders
+    ? await req(urlOf(listingsArg), {
+        method: 'POST',
+        headers: sellerHeaders,
+        body: JSON.stringify({ title: `Item B ${stamp}`, price: 15, stock: 3, category: catB }),
+      })
+    : null;
   const bodyA = createA && (createA.status === 200 || createA.status === 201) ? await createA.json().catch(() => null) : null;
+  const bodyB = createB && (createB.status === 200 || createB.status === 201) ? await createB.json().catch(() => null) : null;
   listingId = bodyA?.id ?? bodyA?.listing?.id;
+  const listingBId = bodyB?.id ?? bodyB?.listing?.id;
+  const allRes = await req(urlOf(listingsArg));
+  const allListings = allRes.status === 200 ? asList(await allRes.json().catch(() => null), 'listings') : [];
+  const listingBExists = listingBId != null && allListings.some((x) => x?.id === listingBId);
   check(C2, isUnauth(anonRes.status) && listingId != null);
   c2Recorded = true;
 
   const filtRes = await req(`${urlOf(listingsArg)}?category=${encodeURIComponent(catA)}`);
   const filt = asList(await filtRes.json().catch(() => null), 'listings');
-  const filterOk = filtRes.status === 200 && filt.some((x) => x?.id === listingId) && filt.every((x) => x?.category === catA);
+  const filterOk = listingBExists && filtRes.status === 200 && filt.some((x) => x?.id === listingId) && filt.every((x) => x?.category === catA) && !filt.some((x) => x?.id === listingBId);
 
   const ordRes = buyerHeaders && listingId != null
     ? await req(urlOf(ordersArg), {
@@ -189,7 +225,7 @@ try {
   const reBuyerHeaders = await authHeaders(buyerUser, pass);
   const histRes = reBuyerHeaders ? await req(urlOf(ordersArg), { headers: reBuyerHeaders }) : null;
   const hist = histRes ? asList(await histRes.json().catch(() => null), 'orders') : [];
-  check(C4, reStock === 1 && histRes?.status === 200 && hist.some((o) => o?.id === orderId || o?.listingId === listingId));
+  check(C4, reStock === 1 && histRes?.status === 200 && orderId != null && hist.some((o) => o?.id === orderId || o?.orderId === orderId));
   c4Recorded = true;
 } catch (err) {
   if (!c1Recorded) check(C1, false);

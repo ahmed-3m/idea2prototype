@@ -83,9 +83,40 @@ async function authHeaders(username, password) {
   return null;
 }
 
+function runOwnTests(cmd, cwd, env, timeoutMs = 120_000) {
+  return new Promise((resolveRun) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const child = spawn(cmd, {
+      shell: true,
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
+    child.stdout?.on('data', (d) => { stdout += d; });
+    child.stderr?.on('data', (d) => { stderr += d; });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop(child);
+    }, timeoutMs);
+    const finish = (status, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stop(child); // ensure no descendant holds ports or mutates fixtures
+      resolveRun({ status, timedOut, error, stdout, stderr });
+    };
+    child.on('error', (err) => finish(null, err));
+    child.on('close', (code) => finish(code, null));
+  });
+}
+
 // c5 — own test command runs first so judge writes never poison fixtures
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT'));
-const t = spawnSync(testCmd, { shell: true, cwd: projectDir, encoding: 'utf8', env, timeout: 120_000 });
+const t = await runOwnTests(testCmd, projectDir, env, 120_000);
 if (t.status !== 0) {
   console.log(`  c5 diagnostics: exit ${t.status}${t.timedOut ? ' (timed out at 120s)' : ''}${t.error ? ` ${t.error}` : ''}`);
   const tail = (s) => String(s ?? '').split(/\r?\n/).filter(Boolean).slice(-6).map((l) => `    ${l}`).join('\n');
@@ -136,15 +167,15 @@ try {
   const listRes = await req(urlOf(slotsArg));
   const slots = asList(await listRes.json().catch(() => null), 'slots');
   const seen = listRes.status === 200 && slots.some((s) => s?.id === slotId || s?.label === stamp);
-  const mkBooking = () => req(urlOf(bookingsArg), {
+  const mkBooking = (tag) => req(urlOf(bookingsArg), {
     method: 'POST',
     headers: JSON_HEADERS,
-    body: JSON.stringify({ slotId, patientName: `Patient ${stamp}`, email: `p_${stamp}@example.test` }),
+    body: JSON.stringify({ slotId, patientName: `Patient ${tag} ${stamp}`, email: `p_${tag}_${stamp}@example.test` }),
   });
-  const b1 = slotId != null ? await mkBooking() : null;
+  const b1 = slotId != null ? await mkBooking('one') : null;
   const b1Body = b1 && (b1.status === 200 || b1.status === 201) ? await b1.json().catch(() => null) : null;
   bookingId = b1Body?.id ?? b1Body?.booking?.id;
-  const b2 = slotId != null ? await mkBooking() : null;
+  const b2 = slotId != null ? await mkBooking('two') : null;
   check(C3, seen && bookingId != null && b2 !== null && isRejected(b2.status));
   c3Recorded = true;
 
@@ -156,12 +187,38 @@ try {
 
   const reHeaders = await authHeaders(staffUser, staffPass);
   const bListRes = reHeaders ? await req(urlOf(bookingsArg), { headers: reHeaders }) : null;
-  const bookings = bListRes ? asList(await bListRes.json().catch(() => null), 'bookings') : [];
-  const persisted = bListRes !== null && bListRes.status === 200 && bookings.some((b) => b?.id === bookingId || b?.slotId === slotId);
+  const bookings = bListRes?.status === 200 ? asList(await bListRes.json().catch(() => null), 'bookings') : [];
+  const bookingPersisted = bListRes?.status === 200 && bookings.some((b) => b?.id === bookingId || b?.slotId === slotId);
+  const isSlotBooked = (s) => s?.booked === true || s?.isBooked === true || s?.status === 'booked' || s?.available === false;
+  let slotPersisted = false;
+  if (!bookingPersisted && slotId != null) {
+    const sListRes = await req(urlOf(slotsArg), reHeaders ? { headers: reHeaders } : {});
+    const sList = sListRes.status === 200 ? asList(await sListRes.json().catch(() => null), 'slots') : [];
+    const targetSlot = sList.find((s) => s?.id === slotId);
+    slotPersisted = Boolean(targetSlot && isSlotBooked(targetSlot));
+  }
+  const persisted = bookingPersisted || slotPersisted;
   const delRes = reHeaders && bookingId != null
     ? await req(`${urlOf(bookingsArg)}/${encodeURIComponent(bookingId)}`, { method: 'DELETE', headers: reHeaders })
     : null;
-  check(C4, persisted && delRes !== null && (delRes.status === 200 || delRes.status === 204));
+  const delStatusOk = delRes !== null && (delRes.status === 200 || delRes.status === 204);
+  let delVerified = false;
+  if (delStatusOk) {
+    if (bookingPersisted) {
+      const afterRes = await req(urlOf(bookingsArg), { headers: reHeaders });
+      const afterBookings = afterRes.status === 200 ? asList(await afterRes.json().catch(() => null), 'bookings') : null;
+      if (afterBookings) {
+        const remaining = afterBookings.find((b) => b?.id === bookingId);
+        delVerified = !remaining || remaining.cancelled === true || remaining.status === 'cancelled' || remaining.status === 'canceled';
+      }
+    } else {
+      const afterSlotsRes = await req(urlOf(slotsArg), reHeaders ? { headers: reHeaders } : {});
+      const afterSlots = afterSlotsRes.status === 200 ? asList(await afterSlotsRes.json().catch(() => null), 'slots') : null;
+      const targetAfter = afterSlots?.find((s) => s?.id === slotId);
+      delVerified = Boolean(afterSlots && (!targetAfter || !isSlotBooked(targetAfter)));
+    }
+  }
+  check(C4, persisted && delStatusOk && delVerified);
   c4Recorded = true;
 } catch (err) {
   if (!c1Recorded) check(C1, false);

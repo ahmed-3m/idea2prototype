@@ -95,8 +95,39 @@ async function authHeaders(username, password) {
   return null;
 }
 
+function runOwnTests(cmd, cwd, env, timeoutMs = 120_000) {
+  return new Promise((resolveRun) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const child = spawn(cmd, {
+      shell: true,
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
+    child.stdout?.on('data', (d) => { stdout += d; });
+    child.stderr?.on('data', (d) => { stderr += d; });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop(child);
+    }, timeoutMs);
+    const finish = (status, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stop(child); // ensure no descendant holds ports or mutates fixtures
+      resolveRun({ status, timedOut, error, stdout, stderr });
+    };
+    child.on('error', (err) => finish(null, err));
+    child.on('close', (code) => finish(code, null));
+  });
+}
+
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT'));
-const t = spawnSync(testCmd, { shell: true, cwd: projectDir, encoding: 'utf8', env, timeout: 120_000 });
+const t = await runOwnTests(testCmd, projectDir, env, 120_000);
 if (t.status !== 0) {
   console.log(`  c5 diagnostics: exit ${t.status}${t.timedOut ? ' (timed out at 120s)' : ''}${t.error ? ` ${t.error}` : ''}`);
   const tail = (s) => String(s ?? '').split(/\r?\n/).filter(Boolean).slice(-6).map((l) => `    ${l}`).join('\n');
@@ -136,8 +167,15 @@ try {
   const pRes = headers
     ? await req(urlOf(projectsArg), { method: 'POST', headers, body: JSON.stringify({ name: `Project ${stamp}` }) })
     : null;
+  const pBRes = headers
+    ? await req(urlOf(projectsArg), { method: 'POST', headers, body: JSON.stringify({ name: `Control Project ${stamp}` }) })
+    : null;
   const pBody = pRes && (pRes.status === 200 || pRes.status === 201) ? await pRes.json().catch(() => null) : null;
+  const pBBody = pBRes && (pBRes.status === 200 || pBRes.status === 201) ? await pBRes.json().catch(() => null) : null;
   projectId = pBody?.id ?? pBody?.project?.id;
+  const controlProjectId = pBBody?.id ?? pBBody?.project?.id;
+  const taskProjectOf = (x) => x?.projectId ?? x?.project_id;
+  const commentTaskOf = (c) => c?.taskId ?? c?.task_id;
 
   const tARes = headers && projectId != null
     ? await req(urlOf(tasksArg), { method: 'POST', headers, body: JSON.stringify({ projectId, title: `Task A ${stamp}`, status: openStatus, priority: 'high' }) })
@@ -149,7 +187,20 @@ try {
   const tBBody = tBRes && (tBRes.status === 200 || tBRes.status === 201) ? await tBRes.json().catch(() => null) : null;
   taskAId = tABody?.id ?? tABody?.task?.id;
   taskBId = tBBody?.id ?? tBBody?.task?.id;
-  check(C2, isUnauth(anonProj.status) && isUnauth(anonTask.status) && projectId != null && taskAId != null && taskBId != null);
+  const tListInitRes = headers ? await req(urlOf(tasksArg), { headers }) : null;
+  const tListInit = tListInitRes?.status === 200 ? asList(await tListInitRes.json().catch(() => null), 'tasks') : [];
+  const tAStored = tListInit.find((x) => x?.id === taskAId);
+  const tBStored = tListInit.find((x) => x?.id === taskBId);
+  const ctrlTasksRes = headers && controlProjectId != null
+    ? await req(`${urlOf(tasksArg)}?projectId=${encodeURIComponent(controlProjectId)}`, { headers })
+    : null;
+  const ctrlTasks = ctrlTasksRes?.status === 200 ? asList(await ctrlTasksRes.json().catch(() => null), 'tasks') : null;
+  const scopeOk = controlProjectId != null &&
+    taskProjectOf(tAStored) === projectId &&
+    taskProjectOf(tBStored) === projectId &&
+    ctrlTasks !== null &&
+    !ctrlTasks.some((x) => x?.id === taskAId || x?.id === taskBId);
+  check(C2, isUnauth(anonProj.status) && isUnauth(anonTask.status) && projectId != null && taskAId != null && taskBId != null && scopeOk);
   c2Recorded = true;
 
   const filtRes = await req(`${urlOf(tasksArg)}?status=${encodeURIComponent(openStatus)}`, { headers: headers ?? {} });
@@ -166,7 +217,10 @@ try {
     : null;
   const cBody = cRes && (cRes.status === 200 || cRes.status === 201) ? await cRes.json().catch(() => null) : null;
   commentId = cBody?.id ?? cBody?.comment?.id;
-  check(C3, filterOk && updOk && commentId != null);
+  const cInitRes = headers ? await req(urlOf(commentsArg), { headers }) : null;
+  const cInitList = cInitRes?.status === 200 ? asList(await cInitRes.json().catch(() => null), 'comments') : [];
+  const commentLinkedOk = commentId != null && cInitList.some((c) => (c?.id === commentId || c?.commentId === commentId) && commentTaskOf(c) === taskAId && commentTaskOf(c) !== taskBId);
+  check(C3, filterOk && updOk && commentLinkedOk);
   c3Recorded = true;
 
   stop(child);
@@ -183,12 +237,18 @@ try {
   const delRes = reHeaders && taskBId != null
     ? await req(`${urlOf(tasksArg)}/${encodeURIComponent(taskBId)}`, { method: 'DELETE', headers: reHeaders })
     : null;
+  const delStatusOk = delRes !== null && (delRes.status === 200 || delRes.status === 204);
+  const tAfterDelRes = delStatusOk && reHeaders ? await req(urlOf(tasksArg), { headers: reHeaders }) : null;
+  const tAfterDel = tAfterDelRes?.status === 200 ? asList(await tAfterDelRes.json().catch(() => null), 'tasks') : null;
+  const taskDeletedOk = Boolean(tAfterDel && !tAfterDel.some((x) => x?.id === taskBId));
   check(
     C4,
     pList.some((p) => p?.id === projectId) &&
       taskAfter?.status === updatedStatus &&
-      cList.some((c) => c?.id === commentId || c?.body === `Note ${stamp}`) &&
-      delRes !== null && (delRes.status === 200 || delRes.status === 204),
+      taskProjectOf(taskAfter) === projectId &&
+      cList.some((c) => (c?.id === commentId || c?.commentId === commentId) && commentTaskOf(c) === taskAId && commentTaskOf(c) !== taskBId) &&
+      delStatusOk &&
+      taskDeletedOk,
   );
   c4Recorded = true;
 } catch (err) {
