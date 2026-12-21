@@ -65,10 +65,50 @@ test('auth-local never mutates the shared account before the new hash resolves',
     !/account\.salt = salt;\s*\n\s*account\.hash = await hashPassword/.test(src),
     'account.salt must not be assigned before the hash resolves — hash into a local first',
   );
+  // General invariant beyond the two canonical sites: no await may sit
+  // between an account.salt assignment and the account.hash assignment that
+  // pairs with it — any interleaving window there exposes a torn
+  // salt+old-hash pair, whatever the surrounding local names. A salt line
+  // with no hash partner within a few lines is left to the healed-count
+  // assertion below, which names the canonical sites.
+  const lines = src.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (!/account\.salt\s*=/.test(lines[i]) || /account\.hash\s*=/.test(lines[i])) continue;
+    for (let j = i + 1; j < lines.length; j++) {
+      assert.ok(
+        !/\bawait\b/.test(lines[j]),
+        `auth-local template line ${j + 1}: an await between account.salt and account.hash can expose a torn pair`,
+      );
+      if (/account\.hash\s*=/.test(lines[j])) break;
+      if (j > i + 6) break;
+    }
+  }
   const healed = [
     ...src.matchAll(/const salt = randomUUID\(\);\s*\n\s*const hash = await hashPassword\(\w+, salt\);\s*\n\s*account\.salt = salt;\s*\n\s*account\.hash = hash;/g),
   ];
   assert.equal(healed.length, 2, 'both password change and reset-confirm must hash before mutating the account');
+});
+
+// PR #117 review round 2: the async-scrypt guarantee (#106) is also a
+// timing-dependent property, and a runtime probe cannot pin it — the
+// generated event-loop test this replaces passed 30/30 with the sync form
+// reverted, because the health probe is answered during the register
+// handler's pre-scrypt awaits (body read, lock, store read) either way.
+// The template text is the deterministic pin: the sync import must be gone,
+// hashPassword must wrap the callback scrypt in a Promise, and every call
+// site must await it.
+test('auth-local hashing never blocks the event loop — scrypt stays async', async () => {
+  const src = (await readFile(
+    join(ROOT, 'skills/idea2prototype/templates/features/auth-local/route.tmpl.mjs'),
+    'utf8',
+  )).replaceAll('\r\n', '\n');
+  assert.ok(!src.includes('scryptSync'), 'the sync scrypt form blocks the event loop for every register/login/reset');
+  assert.ok(
+    /function hashPassword\(\w+, \w+\) \{\s*\n\s*return new Promise\(\(resolve, reject\) => \{\s*\n\s*scrypt\(/.test(src),
+    'hashPassword must wrap the callback scrypt in a Promise — the sync form is what #106 removed',
+  );
+  const unawaited = src.match(/(?<!function )(?<!await )hashPassword\(/g) ?? [];
+  assert.deepEqual(unawaited, [], 'every hashPassword call site must be awaited');
 });
 
 test('README status line carries the current version', async () => {

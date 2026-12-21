@@ -717,28 +717,3 @@ test('auth-local accepts email-style usernames end to end', async () => {
   }
 });
 
-// #106.1: hashing runs on the libuv thread pool, so a register in flight does
-// not block the event loop — /api/health answers first. With the sync form
-// the register handler monopolizes the loop for the whole scrypt and the
-// health response can only land after it.
-test('auth-local hashing is asynchronous — the event loop stays responsive', async () => {
-  const app = await start(0);
-  const base = `http://127.0.0.1:${app.port}`;
-  const username = `bob_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
-  try {
-    const register = fetch(`${base}/api/auth/register`, {
-      method: 'POST',
-      headers: JSON_HEADERS,
-      body: JSON.stringify({ username, password: 'correct horse battery' }),
-    });
-    const health = fetch(`${base}/api/health`);
-    let healthFirst = null;
-    await Promise.all([
-      register.then(() => { if (healthFirst === null) healthFirst = false; }),
-      health.then(() => { if (healthFirst === null) healthFirst = true; }),
-    ]);
-    assert.equal(healthFirst, true);
-  } finally {
-    await app.close();
-  }
-});

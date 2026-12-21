@@ -450,6 +450,8 @@ export function requireAuth(handler) {
 // Email-style logins (#106): @ and + are allowed so the username can be an
 // email address; 3-254 spans the shortest handle to the longest address the
 // cookie can reasonably carry. Local-part pragmatism, not RFC 5322.
+// Matching stays case-sensitive on purpose — these are prototype account
+// names, not normalized emails: Alice@x.com and alice@x.com are two accounts.
 const validUsername = (u) => typeof u === 'string' && /^[a-zA-Z0-9_.@+-]{3,254}$/.test(u);
 const validPassword = (p) => typeof p === 'string' && p.length >= 8 && p.length <= 200;
 
@@ -487,6 +489,8 @@ export default [
     },
   },
   {
+    // Login is not rate-limited by default — wrap this endpoint with
+    // rateLimit() when the app is public-facing (see the rate-limit feature).
     path: '/api/auth/login',
     methods: {
       POST: async ({ body, req }) => {
