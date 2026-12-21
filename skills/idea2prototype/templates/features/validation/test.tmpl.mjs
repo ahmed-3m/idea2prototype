@@ -193,3 +193,244 @@ test('validated(): a bad schema throws when the wrapper is created', () => {
   const wrapped = validated({ count: 'number?' });
   assert.equal(typeof wrapped, 'function');
 });
+
+// --- Object-form tags (#108): enum, min/max, format ---
+
+test('validate(): object-form types behave exactly like string tags', () => {
+  const schema = {
+    name: { type: 'string' },
+    age: { type: 'number' },
+    active: { type: 'boolean' },
+    tags: { type: 'array' },
+  };
+  assert.equal(validate({ name: 'Alice', age: 30, active: true, tags: [] }, schema), null);
+  assert.deepEqual(
+    validate({ name: 123, age: 30, active: true, tags: [] }, schema),
+    [400, { error: 'field "name" must be a string' }],
+  );
+  assert.deepEqual(
+    validate({ name: 'Alice', age: 30, active: true, tags: 'x' }, schema),
+    [400, { error: 'field "tags" must be an array' }],
+  );
+});
+
+test('validate(): object-form optional flag mirrors the "?" suffix', () => {
+  const schema = { name: 'string', age: { type: 'number', optional: true } };
+  assert.equal(validate({ name: 'Alice' }, schema), null);
+  assert.equal(validate({ name: 'Alice', age: 30 }, schema), null);
+  const required = { name: { type: 'string' }, age: { type: 'number' } };
+  assert.deepEqual(
+    validate({ name: 'Alice' }, required),
+    [400, { error: 'field "age" is required' }],
+  );
+});
+
+test('validate(): enum accepts listed values and rejects everything else', () => {
+  const schema = {
+    status: { type: 'string', enum: ['pending', 'confirmed', 'cancelled'] },
+    seats: { type: 'number', enum: [1, 2, 4] },
+  };
+  assert.equal(validate({ status: 'confirmed', seats: 2 }, schema), null);
+  assert.deepEqual(
+    validate({ status: 'nope', seats: 2 }, schema),
+    [400, { error: 'field "status" must be one of: pending, confirmed, cancelled' }],
+  );
+  assert.deepEqual(
+    validate({ status: 'pending', seats: 3 }, schema),
+    [400, { error: 'field "seats" must be one of: 1, 2, 4' }],
+  );
+});
+
+test('validate(): string min/max bound the length, boundaries included', () => {
+  const schema = { title: { type: 'string', min: 1, max: 5 } };
+  assert.equal(validate({ title: 'x' }, schema), null); // exactly min
+  assert.equal(validate({ title: 'five5' }, schema), null); // exactly max
+  assert.deepEqual(
+    validate({ title: '' }, schema),
+    [400, { error: 'field "title" must be at least 1 characters' }],
+  );
+  assert.deepEqual(
+    validate({ title: 'sixsix' }, schema),
+    [400, { error: 'field "title" must be at most 5 characters' }],
+  );
+});
+
+test('validate(): number min/max bound the value, boundaries included', () => {
+  const schema = { temp: { type: 'number', min: -10, max: 40 } };
+  assert.equal(validate({ temp: -10 }, schema), null);
+  assert.equal(validate({ temp: 40 }, schema), null);
+  assert.deepEqual(
+    validate({ temp: -10.1 }, schema),
+    [400, { error: 'field "temp" must be >= -10' }],
+  );
+  assert.deepEqual(
+    validate({ temp: 40.5 }, schema),
+    [400, { error: 'field "temp" must be <= 40' }],
+  );
+});
+
+test('validate(): format email catches malformed addresses', () => {
+  const schema = { email: { type: 'string', format: 'email' } };
+  for (const good of ['a@b.co', 'user.name+tag@sub.domain.org', 'a@b-c.de']) {
+    assert.equal(validate({ email: good }, schema), null, good);
+  }
+  for (const bad of ['a b@c.d', 'a@', '@b.c', 'a@b', 'a@b.', 'plain']) {
+    assert.deepEqual(
+      validate({ email: bad }, schema),
+      [400, { error: 'field "email" must be a valid email' }],
+      bad,
+    );
+  }
+});
+
+test('validate(): format date accepts real ISO 8601 and rejects calendar lies', () => {
+  const schema = { when: { type: 'string', format: 'date' } };
+  for (const good of [
+    '2026-12-20',
+    '2024-02-29', // leap year
+    '2026-12-20T10:30:00Z',
+    '2026-12-20T10:30:00.123+02:00',
+    '2026-12-20T10:30+0200',
+    '2026-12-20T10:30Z',
+  ]) {
+    assert.equal(validate({ when: good }, schema), null, good);
+  }
+  for (const bad of [
+    '2026-02-30', // Date.parse would roll this over — must still fail
+    '2026-13-01',
+    '2026-12-3',
+    '12/20/2026',
+    '2026-12-20 10:30',
+    '2026-12-20T24:00:00Z',
+    '2026-12-20T10:60:00Z',
+    '2026-12-20T10:30:60Z',
+    '2026-12-20T10:30+25:00',
+  ]) {
+    assert.deepEqual(
+      validate({ when: bad }, schema),
+      [400, { error: 'field "when" must be an ISO 8601 date' }],
+      bad,
+    );
+  }
+});
+
+test('validate(): object-form schema errors throw, naming field and reason', () => {
+  const pre = 'invalid validation schema: field "status" ';
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enumm: ['a'] } }),
+    { message: `${pre}has unknown key "enumm" — allowed: type, optional, enum, min, max, format` },
+  );
+  assert.throws(
+    () => validate({}, { status: { optional: true } }),
+    { message: `${pre}is missing "type"` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'strin' } }),
+    { message: `${pre}has type "strin" — use one of string, number, boolean, array` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', optional: 'yes' } }),
+    { message: `${pre}has optional "yes" — use true or false` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: [] } }),
+    { message: `${pre}has enum [] — use a non-empty array of string, number, or boolean values` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'array', enum: ['a'] } }),
+    { message: `${pre}has enum but type is array — enum needs string, number, or boolean` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', min: 5, max: 1 } }),
+    { message: `${pre}has min > max` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'boolean', min: 1 } }),
+    { message: `${pre}has min but type is boolean — bounds need type string or number` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', min: 'one' } }),
+    { message: `${pre}has min "one" — use a finite number` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'number', format: 'email' } }),
+    { message: `${pre}has format but type is number — format needs type string` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', format: 'emails' } }),
+    { message: `${pre}has format "emails" — use email or date` },
+  );
+});
+
+test('validated(): object form wraps handlers and rejects before the handler runs', async () => {
+  let ran = false;
+  const wrapped = validated({ status: { type: 'string', enum: ['a', 'b'] } })(async (ctx) => {
+    ran = true;
+    return [201, { got: ctx.body.status }];
+  });
+  assert.deepEqual(
+    await wrapped({ body: { status: 'c' } }),
+    [400, { error: 'field "status" must be one of: a, b' }],
+  );
+  assert.equal(ran, false);
+  assert.deepEqual(await wrapped({ body: { status: 'a' } }), [201, { got: 'a' }]);
+  assert.equal(ran, true);
+});
+
+test('validate(): enum members are cross-checked against type, bounds, and format at import', () => {
+  const pre = 'invalid validation schema: field "status" ';
+  // A member the runtime filters could never accept made every request 400
+  // blaming the client — the schema is broken, so it throws at import now.
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: [1, 2] } }),
+    { message: `${pre}has enum member 1 which is not a string` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'number', enum: ['a', 'b'] } }),
+    { message: `${pre}has enum member "a" which is not a number` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'boolean', enum: [true, 1] } }),
+    { message: `${pre}has enum member 1 which is not a boolean` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'number', enum: [1, 5], min: 10 } }),
+    { message: `${pre}has enum member 1 below min 10` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['a', 'ab'], min: 2 } }),
+    { message: `${pre}has enum member "a" shorter than min 2` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'number', enum: [1, 50], max: 10 } }),
+    { message: `${pre}has enum member 50 above max 10` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['ab', 'abc'], max: 2 } }),
+    { message: `${pre}has enum member "abc" longer than max 2` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['nope'], format: 'email' } }),
+    { message: `${pre}has enum member "nope" which is not a valid email` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['2026-02-30'], format: 'date' } }),
+    { message: `${pre}has enum member "2026-02-30" which is not a valid ISO 8601 date` },
+  );
+  // The bounds errors still render NaN as NaN, not JSON's null.
+  assert.throws(
+    () => validate({}, { status: { type: 'number', min: NaN } }),
+    { message: 'invalid validation schema: field "status" has min NaN — use a finite number' },
+  );
+});
+
+test('validate(): satisfiable enum+bounds schemas import and route as before', () => {
+  const schema = { level: { type: 'number', enum: [1, 3], min: 0, max: 5 } };
+  assert.equal(validate({ level: 3 }, schema), null);
+  assert.deepEqual(
+    validate({ level: 2 }, schema),
+    [400, { error: 'field "level" must be one of: 1, 3' }],
+  );
+  assert.equal(validate({ word: 'ab' }, { word: { type: 'string', enum: ['ab', 'abc'], min: 2 } }), null);
+  assert.equal(validate({ active: true }, { active: { type: 'boolean', enum: [true, false] } }), null);
+});

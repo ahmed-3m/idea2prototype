@@ -72,7 +72,7 @@ The alternative is letting the agent write the scaffold.
 | `cors` | preflight, `access-control-*` headers, and an origin allowlist. |
 | `sse` | `GET /api/events` as `text/event-stream`, with heartbeats. |
 | `worker-jobs` | `data/jobs.json`, 3 attempts, then status `failed`. |
-| `validation` | flat schema validator (`validate`) and handler wrapper (`validated`). |
+| `validation` | flat schema validator (`validate`) and handler wrapper (`validated`); object-form entries add `enum`, `min`/`max` (string length, number range), and `email`/ISO-date `format`. |
 | `sqlite-store` | zero-dep `node:sqlite` (Node >= 22.13 / 23.4+ / 24+, unflagged) store with WAL mode, `collection()`, and `transaction()`. |
 | `deploy` | `Dockerfile` (non-root Node 22 + healthcheck), `.dockerignore`, `.env.example`, and zero-dep `env.mjs` loader/validator. |
 
