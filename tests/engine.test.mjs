@@ -2930,7 +2930,7 @@ test('add validation keeps the web project green and grows test count', async (t
   const projectDir = await scaffold(t, { feature: 'validation' });
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /25 tests passed/); // 3 web + 22 validation (13 flat + 9 object-form)
+  assert.match(stdout, /27 tests passed/); // 3 web + 24 validation (13 flat + 11 object-form)
 });
 
 // REGRESSION: validated({ count: 'integer' }) used to import cleanly, so check
@@ -2971,7 +2971,7 @@ test('validation bad schema fails check at import and a valid schema still passe
   ].join('\n'));
   const { stdout } = await i2p(['check'], { cwd: goodDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
-  assert.match(stdout, /25 tests passed/); // 3 web + 22 validation (13 flat + 9 object-form)
+  assert.match(stdout, /27 tests passed/); // 3 web + 24 validation (13 flat + 11 object-form)
 });
 
 test('add api-crud refuses validation as a reserved resource name (both add orders)', async (t) => {

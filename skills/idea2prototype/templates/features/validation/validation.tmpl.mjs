@@ -112,6 +112,9 @@ function isPlainSchemaObject(v) {
 }
 
 function shown(tag) {
+  // JSON.stringify renders NaN and Infinity as null — say the actual value,
+  // or a "min: NaN" schema error would blame a null the author never wrote.
+  if (typeof tag === 'number' && !Number.isFinite(tag)) return String(tag);
   // JSON.stringify itself throws on a BigInt or circular tag, and that
   // TypeError would mask the diagnostic — fall back to String() so the
   // field and the supported tags always reach the error. A null-prototype
@@ -196,6 +199,39 @@ function normalizeEntry(key, tag) {
       }
       if (tag.format !== 'email' && tag.format !== 'date') {
         throw new Error(`invalid validation schema: field "${key}" has format ${shown(tag.format)} — use email or date`);
+      }
+    }
+    // Cross-check enum members against the entry's other constraints: a
+    // member the runtime filters can never accept (wrong typeof, outside
+    // min/max, failing format) makes the field unsatisfiable — every request
+    // would 400 blaming the client. The schema is broken, so say so at import.
+    if (tag.enum !== undefined) {
+      for (const member of tag.enum) {
+        if (!checkType(member, type)) {
+          throw new Error(
+            `invalid validation schema: field "${key}" has enum member ${shown(member)} which is not a ${type}`,
+          );
+        }
+        if (tag.min !== undefined && (type === 'string' ? member.length < tag.min : member < tag.min)) {
+          throw new Error(
+            `invalid validation schema: field "${key}" has enum member ${shown(member)} ${type === 'string' ? 'shorter than' : 'below'} min ${tag.min}`,
+          );
+        }
+        if (tag.max !== undefined && (type === 'string' ? member.length > tag.max : member > tag.max)) {
+          throw new Error(
+            `invalid validation schema: field "${key}" has enum member ${shown(member)} ${type === 'string' ? 'longer than' : 'above'} max ${tag.max}`,
+          );
+        }
+        if (tag.format === 'email' && !EMAIL_RE.test(member)) {
+          throw new Error(
+            `invalid validation schema: field "${key}" has enum member ${shown(member)} which is not a valid email`,
+          );
+        }
+        if (tag.format === 'date' && !isIsoDateTime(member)) {
+          throw new Error(
+            `invalid validation schema: field "${key}" has enum member ${shown(member)} which is not a valid ISO 8601 date`,
+          );
+        }
       }
     }
     return { type, optional, enum: tag.enum, min: tag.min, max: tag.max, format: tag.format };

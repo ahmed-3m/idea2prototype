@@ -376,3 +376,61 @@ test('validated(): object form wraps handlers and rejects before the handler run
   assert.deepEqual(await wrapped({ body: { status: 'a' } }), [201, { got: 'a' }]);
   assert.equal(ran, true);
 });
+
+test('validate(): enum members are cross-checked against type, bounds, and format at import', () => {
+  const pre = 'invalid validation schema: field "status" ';
+  // A member the runtime filters could never accept made every request 400
+  // blaming the client — the schema is broken, so it throws at import now.
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: [1, 2] } }),
+    { message: `${pre}has enum member 1 which is not a string` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'number', enum: ['a', 'b'] } }),
+    { message: `${pre}has enum member "a" which is not a number` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'boolean', enum: [true, 1] } }),
+    { message: `${pre}has enum member 1 which is not a boolean` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'number', enum: [1, 5], min: 10 } }),
+    { message: `${pre}has enum member 1 below min 10` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['a', 'ab'], min: 2 } }),
+    { message: `${pre}has enum member "a" shorter than min 2` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'number', enum: [1, 50], max: 10 } }),
+    { message: `${pre}has enum member 50 above max 10` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['ab', 'abc'], max: 2 } }),
+    { message: `${pre}has enum member "abc" longer than max 2` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['nope'], format: 'email' } }),
+    { message: `${pre}has enum member "nope" which is not a valid email` },
+  );
+  assert.throws(
+    () => validate({}, { status: { type: 'string', enum: ['2026-02-30'], format: 'date' } }),
+    { message: `${pre}has enum member "2026-02-30" which is not a valid ISO 8601 date` },
+  );
+  // The bounds errors still render NaN as NaN, not JSON's null.
+  assert.throws(
+    () => validate({}, { status: { type: 'number', min: NaN } }),
+    { message: 'invalid validation schema: field "status" has min NaN — use a finite number' },
+  );
+});
+
+test('validate(): satisfiable enum+bounds schemas import and route as before', () => {
+  const schema = { level: { type: 'number', enum: [1, 3], min: 0, max: 5 } };
+  assert.equal(validate({ level: 3 }, schema), null);
+  assert.deepEqual(
+    validate({ level: 2 }, schema),
+    [400, { error: 'field "level" must be one of: 1, 3' }],
+  );
+  assert.equal(validate({ word: 'ab' }, { word: { type: 'string', enum: ['ab', 'abc'], min: 2 } }), null);
+  assert.equal(validate({ active: true }, { active: { type: 'boolean', enum: [true, false] } }), null);
+});
