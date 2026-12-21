@@ -138,8 +138,11 @@ export default [
         const bad = requireObject(body);
         if (bad) return bad;
         // body first: the server owns id + createdAt — a client-sent id would
-        // otherwise duplicate (or shadow) an existing item
-        const item = { ...body, id: randomUUID(), createdAt: new Date().toISOString() };
+        // otherwise duplicate (or shadow) an existing item. updatedAt is the
+        // server's too (mergeInto stamps it on every write), so a client's is
+        // stripped here rather than surviving to forge the record's history.
+        const { updatedAt, ...fields } = body;
+        const item = { ...fields, id: randomUUID(), createdAt: new Date().toISOString() };
         (await load()).push(item);
         await persist();
         return [201, item];

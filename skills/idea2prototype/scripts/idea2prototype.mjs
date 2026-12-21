@@ -481,7 +481,13 @@ async function addFeature(feature, def, opts) {
   for (const [dest, tmplFile] of Object.entries(files)) {
     const tmpl = await readFile(join(FEATURES_DIR, feature, tmplFile), 'utf8');
     await mkdir(dirname(join(process.cwd(), dest)), { recursive: true });
-    await writeFile(join(process.cwd(), dest), tmpl.replaceAll('{{resource}}', opts.resource ?? ''));
+    await writeFile(
+      join(process.cwd(), dest),
+      // {{name}} is the project's own name from the marker — the --ui page
+      // title carries it, and leaving the placeholder unreplaced shipped the
+      // braces into the served page.
+      tmpl.replaceAll('{{resource}}', opts.resource ?? '').replaceAll('{{name}}', marker.name ?? ''),
+    );
   }
 
   marker.features.push({
@@ -1609,6 +1615,10 @@ async function fetchPathWarns(projectDir, frontendFiles, served) {
     const source = await readFile(file, 'utf8');
     for (const match of source.matchAll(/fetch\(\s*(['"`])([^'"`]+)\1/g)) {
       const raw = match[2];
+      // A closing quote followed by + (or another literal) is concatenation —
+      // the matched string is only part of the path, so there is nothing
+      // statically resolveable to warn about.
+      if (/^\s*[+`]/.test(source.slice(match.index + match[0].length))) continue;
       if (!raw.startsWith('/api/')) continue;
       if (raw.includes('${')) continue; // interpolated — cannot be resolved statically
       const path = raw.split(/[?#]/)[0];

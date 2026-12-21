@@ -126,9 +126,11 @@ test('{{resource}} PATCH merges like PUT and writes stamp updatedAt', async () =
   const base = `http://127.0.0.1:${app.port}/api/{{resource}}`;
   try {
     const created = await (
-      await fetch(base, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ title: 'first', done: false }) })
+      await fetch(base, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ title: 'first', done: false, id: 'spoofed', createdAt: 'spoofed', updatedAt: '2000-01-01T00:00:00.000Z' }) })
     ).json();
-    assert.equal(created.updatedAt, undefined, 'create stamps createdAt only');
+    assert.notEqual(created.id, 'spoofed', 'id stays server-owned on create');
+    assert.notEqual(created.createdAt, 'spoofed', 'createdAt stays server-owned on create');
+    assert.equal(created.updatedAt, undefined, 'a client-sent updatedAt is stripped — create stamps createdAt only');
 
     await new Promise((r) => setTimeout(r, 5)); // distinct timestamps
     const patched = await (

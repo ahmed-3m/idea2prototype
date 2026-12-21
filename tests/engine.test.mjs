@@ -181,6 +181,9 @@ test('add api-crud --ui ships a wired view and stays warn-free', async (t) => {
   assert.doesNotMatch(stdout, /warn:/);
   const page = await readFile(join(projectDir, 'public', 'todos.html'), 'utf8');
   assert.match(page, /todos-ui\.js/, 'the page loads its script');
+  // The title ships the project's real name — never an unreplaced placeholder.
+  assert.match(page, /<title>todos — [^<{]+<\/title>/, 'the title names the resource and the project');
+  assert.doesNotMatch(page, /\{\{name\}\}/);
 });
 
 test('add api-crud --ui refuses the api template and foreign features', async (t) => {
@@ -199,9 +202,12 @@ test('add api-crud --ui refuses the api template and foreign features', async (t
 // #105: the fetch-path check — a literal /api/... fetch no route serves is a
 // warn on the PASSing syntax step; served routes (and the server's own
 // /api/health, and interpolated paths) stay silent.
-test('check warns when a frontend file fetches an unroute path, without failing', async (t) => {
+test('check warns when a frontend file fetches an unrouted path, without failing', async (t) => {
   const projectDir = await scaffold(t, {});
-  await writeFile(join(projectDir, 'public', 'rogue.js'), 'const x = fetch("/api/nope");\nconst y = fetch(`/api/todos/${x}`);\nconst z = fetch("/api/health");\n');
+  await writeFile(
+    join(projectDir, 'public', 'rogue.js'),
+    'const x = fetch("/api/nope");\nconst y = fetch(`/api/todos/${x}`);\nconst z = fetch("/api/health");\nconst w = fetch("/api/todos/" + id);\n',
+  );
   const { stdout } = await i2p(['check'], { cwd: projectDir });
   assert.match(stdout, /PASS \(3\/3 passed\)/);
   assert.match(stdout, /warn: public\/rogue\.js fetches "\/api\/nope" — no route serves it/);
