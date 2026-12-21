@@ -118,6 +118,24 @@ test('README status line carries the current version', async () => {
   assert.match(readme, new RegExp(`\\*\\*Status:\\*\\* v${VERSION.replace(/\./g, '\\.')}\\b`));
 });
 
+test('README read-back figure quotes the sample block', async () => {
+  // The "What the agent reads back" row cites the four-line verdict above it
+  // as 211 characters — exact for the specimen including its 3 line breaks
+  // (208 text chars), and so since the row first appeared. An audit once
+  // read the figure as stale only because a CRLF checkout inflated its own
+  // count; pin figure to block so an edit to either fails here instead of
+  // silently staling. LF-normalize before counting — the figure must not
+  // depend on the checkout's line endings.
+  const readme = (await readFile(join(ROOT, 'README.md'), 'utf8')).replace(/\r\n/g, '\n');
+  const block = /```text\n(Idea2Prototype check[\s\S]*?)\n```/.exec(readme);
+  assert.ok(block, 'sample verdict block not found in README');
+  const lines = block[1].split('\n');
+  assert.equal(lines.length, 4, 'sample block must be the four advertised lines');
+  const row = /four lines, (\d+) characters/.exec(readme);
+  assert.ok(row, 'read-back figure row not found in README');
+  assert.equal(row[1], String(block[1].length), 'read-back figure must equal the sample block including its line breaks');
+});
+
 test('every package.json files[] entry exists in the repo', async () => {
   const packageJson = await readJson(join(ROOT, 'package.json'));
   assert.ok(packageJson.files.length > 0);
