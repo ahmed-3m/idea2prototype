@@ -4,11 +4,24 @@
 // 120s cap, tail diagnostics); exactly five entries via recorded flags;
 // readiness short-circuit; unconditional process-tree kill on Win32 & POSIX;
 // 5s/2s fetch caps; MSYS path normalization; unique per-run stamps.
-// Usage: node judge-spec13.mjs <projectDir> <port> "<startCmd>" <registerPath> <loginPath> <projectsPath> <tasksPath> <commentsPath> "<testCmd>"
+// Usage: node judge-spec13.mjs <projectDir> <port> "<startCmd>" <registerPath> <loginPath> <projectsPath> <tasksPath> <commentsPath> "<testCmd>" [openStatus] [doneStatus] [updatedStatus]
 import { spawn, spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 
-const [rawDir, portArg, startCmd, regArg, loginArg, projectsArg, tasksArg, commentsArg, testCmd] = process.argv.slice(2);
+const [
+  rawDir,
+  portArg,
+  startCmd,
+  regArg,
+  loginArg,
+  projectsArg,
+  tasksArg,
+  commentsArg,
+  testCmd,
+  openStatus = 'open',
+  doneStatus = 'done',
+  updatedStatus = 'in-progress',
+] = process.argv.slice(2);
 const projectDir = resolve(rawDir ?? '.');
 const port = Number(portArg);
 const base = `http://127.0.0.1:${port}`;
@@ -117,7 +130,7 @@ try {
   const anonTask = await req(urlOf(tasksArg), {
     method: 'POST',
     headers: JSON_HEADERS,
-    body: JSON.stringify({ title: `Anon task ${stamp}`, status: 'open', priority: 'high' }),
+    body: JSON.stringify({ title: `Anon task ${stamp}`, status: openStatus, priority: 'high' }),
   });
   const headers = await authHeaders(memberUser, pass);
   const pRes = headers
@@ -127,10 +140,10 @@ try {
   projectId = pBody?.id ?? pBody?.project?.id;
 
   const tARes = headers && projectId != null
-    ? await req(urlOf(tasksArg), { method: 'POST', headers, body: JSON.stringify({ projectId, title: `Task A ${stamp}`, status: 'open', priority: 'high' }) })
+    ? await req(urlOf(tasksArg), { method: 'POST', headers, body: JSON.stringify({ projectId, title: `Task A ${stamp}`, status: openStatus, priority: 'high' }) })
     : null;
   const tBRes = headers && projectId != null
-    ? await req(urlOf(tasksArg), { method: 'POST', headers, body: JSON.stringify({ projectId, title: `Task B ${stamp}`, status: 'done', priority: 'low' }) })
+    ? await req(urlOf(tasksArg), { method: 'POST', headers, body: JSON.stringify({ projectId, title: `Task B ${stamp}`, status: doneStatus, priority: 'low' }) })
     : null;
   const tABody = tARes && (tARes.status === 200 || tARes.status === 201) ? await tARes.json().catch(() => null) : null;
   const tBBody = tBRes && (tBRes.status === 200 || tBRes.status === 201) ? await tBRes.json().catch(() => null) : null;
@@ -139,12 +152,12 @@ try {
   check(C2, isUnauth(anonProj.status) && isUnauth(anonTask.status) && projectId != null && taskAId != null && taskBId != null);
   c2Recorded = true;
 
-  const filtRes = await req(`${urlOf(tasksArg)}?status=open`, { headers: headers ?? {} });
+  const filtRes = await req(`${urlOf(tasksArg)}?status=${encodeURIComponent(openStatus)}`, { headers: headers ?? {} });
   const filt = asList(await filtRes.json().catch(() => null), 'tasks');
-  const filterOk = filtRes.status === 200 && filt.some((x) => x?.id === taskAId) && filt.every((x) => x?.status === 'open') && !filt.some((x) => x?.id === taskBId);
+  const filterOk = filtRes.status === 200 && filt.some((x) => x?.id === taskAId) && filt.every((x) => x?.status === openStatus) && !filt.some((x) => x?.id === taskBId);
 
   const patchRes = headers && taskAId != null
-    ? await req(`${urlOf(tasksArg)}/${encodeURIComponent(taskAId)}`, { method: 'PATCH', headers, body: JSON.stringify({ status: 'in-progress' }) })
+    ? await req(`${urlOf(tasksArg)}/${encodeURIComponent(taskAId)}`, { method: 'PATCH', headers, body: JSON.stringify({ status: updatedStatus }) })
     : null;
   const updOk = patchRes !== null && (patchRes.status === 200 || patchRes.status === 204);
 
@@ -173,7 +186,7 @@ try {
   check(
     C4,
     pList.some((p) => p?.id === projectId) &&
-      taskAfter?.status === 'in-progress' &&
+      taskAfter?.status === updatedStatus &&
       cList.some((c) => c?.id === commentId || c?.body === `Note ${stamp}`) &&
       delRes !== null && (delRes.status === 200 || delRes.status === 204),
   );

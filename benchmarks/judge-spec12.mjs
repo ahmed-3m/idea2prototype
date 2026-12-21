@@ -45,13 +45,17 @@ function stop(child) {
 }
 async function waitReady(deadlineMs = 15_000) {
   const deadline = Date.now() + deadlineMs;
+  const targets = [base, urlOf(listingsArg)];
   while (Date.now() < deadline) {
-    try {
-      const r = await fetch(base, { signal: AbortSignal.timeout(2_000) });
-      if (r.status < 500) return true;
-    } catch {
-      await new Promise((r) => setTimeout(r, 250));
+    for (const target of targets) {
+      try {
+        const r = await fetch(target, { signal: AbortSignal.timeout(2_000) });
+        if (r.status < 500) return true;
+      } catch {
+        // try the next readiness target before sleeping
+      }
     }
+    await new Promise((r) => setTimeout(r, 250));
   }
   return false;
 }

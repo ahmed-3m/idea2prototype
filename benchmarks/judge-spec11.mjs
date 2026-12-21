@@ -95,6 +95,11 @@ if (t.status !== 0) {
 check(`c5 own test command passes (${testCmd})`, t.status === 0);
 
 const stamp = `clinic-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+const slotAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+slotAt.setUTCSeconds(0, 0);
+const slotIso = slotAt.toISOString();
+const slotDate = slotIso.slice(0, 10);
+const slotTime = slotIso.slice(11, 16);
 const staffUser = `staff_${stamp}@example.test`;
 const staffPass = 'correct horse battery';
 let slotId;
@@ -113,14 +118,14 @@ try {
   const anonSlot = await req(urlOf(slotsArg), {
     method: 'POST',
     headers: JSON_HEADERS,
-    body: JSON.stringify({ label: stamp, startAt: '2026-12-30T10:00:00Z' }),
+    body: JSON.stringify({ label: stamp, startAt: slotIso, date: slotDate, time: slotTime }),
   });
   staffHeaders = await authHeaders(staffUser, staffPass);
   const slotRes = staffHeaders
     ? await req(urlOf(slotsArg), {
         method: 'POST',
         headers: staffHeaders,
-        body: JSON.stringify({ label: stamp, startAt: '2026-12-30T10:00:00Z', date: '2026-12-30', time: '10:00' }),
+        body: JSON.stringify({ label: stamp, startAt: slotIso, date: slotDate, time: slotTime }),
       })
     : null;
   const slotBody = slotRes && (slotRes.status === 200 || slotRes.status === 201) ? await slotRes.json().catch(() => null) : null;

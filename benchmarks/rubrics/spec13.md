@@ -12,6 +12,7 @@ Five binary criteria. All checks are behavioral over HTTP through the endpoints 
 
 Judge:
 ```
-node benchmarks/judge-spec13.mjs <projectDir> <port> "<startCmd>" <registerPath> <loginPath> <projectsPath> <tasksPath> <commentsPath> "<testCmd>"
+node benchmarks/judge-spec13.mjs <projectDir> <port> "<startCmd>" <registerPath> <loginPath> <projectsPath> <tasksPath> <commentsPath> "<testCmd>" [openStatus] [doneStatus] [updatedStatus]
 ```
+Optional status args default to `open`, `done`, and `in-progress`; pass the project's documented status vocabulary when it differs (e.g. `open done in_progress`).
 Envelope tolerance: lists may be bare arrays or wrapped in `projects`/`tasks`/`comments`/`data`/`items`. Hardened family conventions: c5-first with tail diagnostics, exactly 5 recorded criteria even on mid-flow throws, readiness short-circuit, unconditional process-tree kill on Win32 & POSIX, 5s/2s fetch timeouts, unique per-run stamps.
