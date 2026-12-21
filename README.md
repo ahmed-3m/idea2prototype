@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/ahmed-3m/idea2prototype/actions/workflows/ci.yml"><img src="https://github.com/ahmed-3m/idea2prototype/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://www.npmjs.com/package/@ahmed-3m/idea2prototype"><img src="https://img.shields.io/npm/v/@ahmed-3m/idea2prototype" alt="npm version"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/ahmed-3m/idea2prototype/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://nodejs.org/en/about/previous-releases"><img src="https://img.shields.io/badge/node-%3E%3D18.17-green.svg" alt="Node 18.17 or later"></a>
 </p>
 
@@ -32,7 +32,7 @@ npm start
 
 The process stays in the foreground, and the template prints the URL it bound.
 
-A complete walkthrough — every install path and the first-prototype flow — lives in [docs/how-to-use.md](docs/how-to-use.md).
+A complete walkthrough — every install path and the first-prototype flow — lives in [docs/how-to-use.md](https://github.com/ahmed-3m/idea2prototype/blob/main/docs/how-to-use.md).
 
 ## Why
 
@@ -88,11 +88,11 @@ The alternative is letting the agent write the scaffold.
 
 </details>
 
-Connecting two features is a small edit to generated files the tool now considers yours; the worked example is in [`skills/idea2prototype/SKILL.md`](skills/idea2prototype/SKILL.md).
+Connecting two features is a small edit to generated files the tool now considers yours; the worked example is in [`skills/idea2prototype/SKILL.md`](https://github.com/ahmed-3m/idea2prototype/blob/main/skills/idea2prototype/SKILL.md).
 
 ## For an agent
 
-Plugin manifests live in [`.claude-plugin/`](.claude-plugin/) and [`.cursor-plugin/`](.cursor-plugin/); the skill is at [`skills/idea2prototype/SKILL.md`](skills/idea2prototype/SKILL.md).
+Plugin manifests live in [`.claude-plugin/`](https://github.com/ahmed-3m/idea2prototype/tree/main/.claude-plugin) and [`.cursor-plugin/`](https://github.com/ahmed-3m/idea2prototype/tree/main/.cursor-plugin); the skill is at [`skills/idea2prototype/SKILL.md`](https://github.com/ahmed-3m/idea2prototype/blob/main/skills/idea2prototype/SKILL.md).
 
 | Agent | Install |
 |---|---|
@@ -108,7 +108,7 @@ One prompt to hand your agent:
 Add a recipes resource with `npx @ahmed-3m/idea2prototype add api-crud --resource recipes`, then run `npm run check`. Keep the verdict green.
 ```
 
-**Make any agent use it:** copy [`agents/AGENTS.md`](agents/AGENTS.md) (or `agents/CLAUDE.md`) into your project — it teaches the agent the commands and the check-first workflow.
+**Make any agent use it:** copy [`agents/AGENTS.md`](https://github.com/ahmed-3m/idea2prototype/blob/main/agents/AGENTS.md) (or `agents/CLAUDE.md`) into your project — it teaches the agent the commands and the check-first workflow.
 
 ## Benchmarks
 
@@ -148,13 +148,13 @@ The syntax step runs `node --check` on server code and parses every `public/**/*
 
 ## Contributing
 
-New templates and features are exactly two template files + one registry entry — see [CONTRIBUTING.md](CONTRIBUTING.md). The engine suite (`node --test tests/engine.test.mjs tests/consistency.test.mjs`) runs on ubuntu/windows/macos across Node 18/22/24 in CI and must stay green. `AGENTS.md` documents the architecture for humans and coding agents alike.
+New templates and features are exactly two template files + one registry entry — see [CONTRIBUTING.md](https://github.com/ahmed-3m/idea2prototype/blob/main/CONTRIBUTING.md). The engine suite (`node --test tests/engine.test.mjs tests/consistency.test.mjs`) runs on ubuntu/windows/macos across Node 18/22/24 in CI and must stay green. `AGENTS.md` documents the architecture for humans and coding agents alike.
 
 If the idea is still fuzzy, [brainstorm2idea](https://github.com/ahmed-3m/brainstorm2idea) is an optional stage before this one — a Socratic dialogue that turns raw thought into a brief you can scaffold from.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/ahmed-3m/idea2prototype/blob/main/LICENSE).
 
 ---
 
