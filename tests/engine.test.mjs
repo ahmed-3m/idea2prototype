@@ -413,17 +413,52 @@ const BODY_TESTS = [
   '  }',
   '});',
   '',
+  "test('empty-body POST keeps rawBody at zero bytes and body undefined', async () => {",
+  '  const app = await start(0);',
+  '  try {',
+  '    const res = await fetch(`http://127.0.0.1:${app.port}/api/bodyecho`, {',
+  "      method: 'POST',",
+  "      headers: { 'content-type': 'application/json' },",
+  '    });',
+  '    assert.equal(res.status, 200);',
+  '    const { body, bytes } = await res.json();',
+  '    assert.equal(body, undefined);',
+  '    assert.equal(bytes, 0);',
+  '  } finally {',
+  '    await app.close();',
+  '  }',
+  '});',
+  '',
+  "test('an explicitly-labelled non-JSON body stays raw-only instead of 400ing as invalid JSON', async () => {",
+  '  const app = await start(0);',
+  '  try {',
+  "    const xml = '<note><to>you</to></note>';",
+  '    const res = await fetch(`http://127.0.0.1:${app.port}/api/bodyecho`, {',
+  "      method: 'POST',",
+  "      headers: { 'content-type': 'text/xml' },",
+  '      body: xml,',
+  '    });',
+  '    assert.equal(res.status, 200);',
+  '    const { body, bytes, hmac } = await res.json();',
+  '    assert.equal(body, undefined); // never JSON-guessed',
+  '    assert.equal(bytes, xml.length);',
+  "    assert.equal(hmac, createHmac('sha256', 'k3y').update(Buffer.from(xml)).digest('hex'));",
+  '  } finally {',
+  '    await app.close();',
+  '  }',
+  '});',
+  '',
 ].join('\n');
 
 for (const template of ['web', 'api']) {
   test(`${template}: urlencoded form POST reaches the handler and rawBody is always the exact bytes`, { timeout: 180_000 }, async (t) => {
     const projectDir = await scaffold(t, { template });
-    await mkdir(join(projectDir, 'routes'));
+    await mkdir(join(projectDir, 'routes'), { recursive: true });
     await writeFile(join(projectDir, 'routes', 'bodyecho.mjs'), BODY_ECHO_ROUTE);
     await writeFile(join(projectDir, 'tests', 'body.test.mjs'), BODY_TESTS);
     const { stdout } = await i2p(['check'], { cwd: projectDir });
     assert.match(stdout, /PASS \(3\/3 passed\)/);
-    assert.match(stdout, /5 tests passed/); // 3 template + 2 body tests
+    assert.match(stdout, /7 tests passed/); // 3 template + 4 body tests
   });
 }
 

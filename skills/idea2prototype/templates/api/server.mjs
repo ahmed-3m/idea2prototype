@@ -227,6 +227,11 @@ export async function start(requestedPort = Number(process.env.PORT ?? 3000), ma
             // HTML <form method="POST"> bodies. Values arrive as strings, just
             // like query strings (no type coercion; repeated keys keep the last).
             ctx.body = Object.fromEntries(new URLSearchParams(raw.toString('utf8')));
+          } else if (contentType && !contentType.includes('json') && raw.length) {
+            // An explicitly-labelled non-JSON body (text/xml, text/plain, ...)
+            // stays raw-only like multipart: the handler reads ctx.rawBody.
+            // Guessing JSON on it used to 400 "invalid JSON body" before the
+            // handler ever ran.
           } else if (raw.length) {
             const text = raw.toString('utf8');
             if (jsonTooDeep(text)) return sendJson(res, 400, { error: `JSON body nested too deeply (max ${MAX_JSON_DEPTH} levels)` });
