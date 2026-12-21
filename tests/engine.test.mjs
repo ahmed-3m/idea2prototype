@@ -1013,9 +1013,15 @@ test('a location past the note cap still carries the error reason', { timeout: 1
   await mkdir(deep, { recursive: true });
   await writeFile(join(deep, 'server.mjs'), 'const broken = ({\n');
   await writeFile(join(deep, 'package.json'), '{"name":"deep","version":"1.0.0"}');
-  const { stdout } = await i2p(['verify', deep], { cwd: HERE });
-  assert.match(stdout, /syntax\s+FAIL/);
-  assert.match(stdout, /— SyntaxError: Unexpected end of input/);
+  // verify FAILS this fixture, so the command exits non-zero and promisified
+  // execFile rejects — read the report off the rejection like every other
+  // failing-verdict test in this file does.
+  await assert.rejects(
+    i2p(['verify', deep], { cwd: HERE }),
+    (err) =>
+      /syntax\s+FAIL/.test(err.stdout ?? '') &&
+      /— SyntaxError: Unexpected end of input/.test(err.stdout ?? ''),
+  );
 });
 
 test('verify judges a foreign (non-scaffolded) project from another cwd', async (t) => {
