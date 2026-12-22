@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
+- Fix (#122): the README that ships in the npm tarball links LICENSE, the docs, the workflow skill, and the plugin folders by absolute `github.com` URL — npm renders the tarball's README on its own domain, where the relative paths 404'd — and the read-back example's `four lines, 211 characters` figure is pinned to the sample block above it by a consistency test, so an edit to either fails CI instead of silently staling.
 - Fix (#119 CI): the "Composing features" worked example and the engine test that executes it literally follow the api-crud create handler as it stands after the `updatedAt` strip — the example's replacement anchor still named the pre-strip `{ ...body }` shape, so stamping the author silently no-opped and the composed project's own protected-posts test failed on every CI lane; the test now asserts every replacement anchor, so template drift fails the example by name instead of the composed app's behavior.
 - Feature (#105): `add api-crud --ui` (web template only — the api template serves no static files, and `--ui` is api-crud's alone) ships a wired admin page — `public/<resource>.html` + `public/<resource>-ui.js` with list/create/delete wired to the resource routes — and `check` warns, never fails, when a frontend file fetches a literal `/api/...` path no route serves; interpolated and concatenated fetch paths stay out of scope.
 - Feature (#107): api-crud lists gain pagination and filtering — `?limit=` (capped at 100) and `?offset=` page the list, every other query-string key filters by field equality — and `PUT`/`PATCH` share one shallow-merge semantics that stamps `updatedAt` on every write.
