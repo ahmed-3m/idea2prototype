@@ -1,5 +1,6 @@
 {
   "name": "ahmed-3m",
+  "description": "Coding-agent plugins by Ahmed Mohammed: scaffold and verify working prototypes.",
   "owner": {
     "name": "Ahmed Mohammed"
   },
@@ -10,7 +11,7 @@
       "version": "1.4.0",
       "displayName": "Idea2Prototype",
       "category": "developer-tools",
-      "description": "Turn ideas into tested prototypes with token-lean scaffolds and one-command verification."
+      "description": "Turn ideas into tested prototypes with ready-made scaffolds and one-command verification."
     }
   ]
 }

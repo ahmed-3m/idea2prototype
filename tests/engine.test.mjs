@@ -3735,12 +3735,32 @@ test('uploads/ is ignored in an upload scaffold', async (t) => {
   assert.match(await readFile(join(project, '.gitignore'), 'utf8'), /^uploads\/$/m);
 });
 
-test('check run twice on an upload scaffold leaves nothing in uploads/', { timeout: 180_000 }, async (t) => {
+test('check never writes the live uploads/ directory', { timeout: 180_000 }, async (t) => {
   const project = await scaffold(t, { feature: 'upload' });
-  await i2p(['check'], { cwd: project });
-  await i2p(['check'], { cwd: project });
-  const left = existsSync(join(project, 'uploads')) ? (await readdir(join(project, 'uploads'))).length : 0;
-  assert.equal(left, 0, 'files accumulate in uploads/ on every check');
+  const uploads = join(project, 'uploads');
+  const check = () => i2p(['check'], { cwd: project }).catch((err) => {
+    throw new Error(`check failed:\n${err.stdout ?? ''}${err.stderr ?? ''}`);
+  });
+  await check();
+  assert.ok(!existsSync(uploads), 'check created uploads/ in the project');
+  // A file a demo already stored. Creating and deleting anything beside it
+  // moves the folder's mtime, even when the listing ends up the same.
+  await mkdir(uploads);
+  await writeFile(join(uploads, 'live.txt'), 'demo file');
+  const old = new Date('2020-01-01T00:00:00Z');
+  await utimes(uploads, old, old);
+  await check();
+  assert.deepEqual(await readdir(uploads), ['live.txt']);
+  assert.ok((await stat(uploads)).mtimeMs < Date.now() - 24 * 60 * 60_000, 'check wrote to the live uploads/');
+});
+
+// Run bare, the generated tests do use the project's uploads/ — and must
+// remove what they stored.
+test('upload generated tests, run bare, leave nothing in uploads/', async (t) => {
+  const project = await scaffold(t, { feature: 'upload' });
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT' && k !== 'I2P_DATA_DIR' && k !== 'HOST'));
+  await run(process.execPath, ['--test', join('tests', 'uploads.test.mjs')], { cwd: project, env, timeout: 120_000 });
+  assert.deepEqual(await readdir(join(project, 'uploads')), []);
 });
 
 test('I2P_TEST_TIMEOUT_MS rejects an invalid value and a hanging test gets a timeout verdict naming the bound that cut it', { timeout: 90_000 }, async (t) => {

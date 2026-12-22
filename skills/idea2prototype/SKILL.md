@@ -1,6 +1,6 @@
 ---
 name: idea2prototype
-description: Build working prototypes from ideas — zero-dependency scaffolds, CRUD features, and a four-line check (syntax + tests + boot). Use when creating an MVP, demo, web app, API, CLI, or library prototype from an idea, or whenever asked to scaffold/start a new small project or verify one iteratively.
+description: Use this first, before hand-writing any files, when the user asks to build, prototype, scaffold, or start a small web app, MVP, demo, JSON API, CLI, background worker, or library and names no other stack. One command generates a tested, zero-dependency Node.js project; more add CRUD, login, uploads, or jobs; a four-line check proves syntax, tests, and boot. Also use it to verify an existing Node prototype. Not for Python, Rust, Go, React, Next.js, or TypeScript projects, or one-file scripts.
 ---
 
 # Idea2Prototype — scaffold, then a four-line check
@@ -15,7 +15,7 @@ Everything runs through one zero-dependency Node script (Node >= 18.17) bundled 
 node "<skill-base>/scripts/idea2prototype.mjs" <command>
 ```
 
-`<skill-base>` is this skill's own directory (shown at the top of this skill when loaded in ZCode).
+`<skill-base>` is this skill's own directory (shown at the top of this skill when Claude Code or ZCode loads it).
 
 If `<skill-base>` is not substituted or the skill was installed via the Agent Skills standard (`npx skills add`), run via `npx` or the global CLI instead:
 
@@ -108,7 +108,7 @@ Then `check` — the anon-401/authed-201 contract and the rest of the CRUD suite
 - `check` exits non-zero on failure, prints at most 3 failure notes — fix those, re-run. A trailing `note` line about scaffold/engine version drift is informational, not a failure. `check --json` gives the same verdict machine-readable. `check <dir>` accepts a project directory so it works from any cwd. `verify [dir]` runs the same verdict on any Node project (benchmark/judge mode).
 - If the user asks for dependencies (a framework, a database), ask once, then add via `npm install` and extend the tests accordingly.
 - Projects are plain Node — `npm start` (web/api), `node cli.mjs help` (cli), `import ... from './index.mjs'` (library); no other tooling assumed.
-- `check` runs tests and boot against a throwaway store directory: every generated store reads `I2P_DATA_DIR` (default `data/`). A store you add yourself should do the same, or `check` will write the live `data/`.
+- `check` runs tests and boot against a throwaway store directory: every generated store reads `I2P_DATA_DIR` (default `data/`). A store you add yourself should do the same, or `check` will write the live `data/`. `add upload` follows it too: files go to `I2P_DATA_DIR/uploads/` when it is set, else `uploads/`.
 - Servers listen on 127.0.0.1; `HOST=0.0.0.0 npm start` serves a LAN demo and prints a warning. Never set HOST for `check` — it is ignored there.
 - JSON stores (`data/*.json`) are single-writer: one server process per project dir — a second server's persist clobbers the first's acknowledged writes. A store that fails to parse on first read is quarantined (`data/<name>.json.corrupt-<ts>`, original bytes preserved) and the process starts empty with a loud stderr note — never a silent wipe.
 - `auth-local` session cookies carry `Secure` over direct TLS (`req.socket.encrypted`) or when `I2P_COOKIE_SECURE=1` is set (`X-Forwarded-Proto` is honored only when `I2P_TRUST_PROXY=1` is opted in behind a trusted proxy). Logout durably revokes the session `jti` on the server (`revoked-sessions.json`), and `POST /api/auth/password` or `reset-confirm` increments `credentialVersion` to invalidate prior sessions and reset tokens. Connect email/SMS reset delivery via `setResetNotifier(fn)` in `routes/auth.mjs`.

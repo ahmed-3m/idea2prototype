@@ -1194,7 +1194,7 @@ async function runChecks(projectDir, asJson, mode = 'check') {
   const syntax = await stepSyntax(projectDir, marker);
   steps.push(syntax);
   // Tests and boot write to a throwaway store directory (I2P_DATA_DIR, which
-  // every generated store honors), never the project's live data/: a check
+  // every generated store and `upload` honor), never the live data/ or uploads/: a check
   // used to leave test accounts and jobs behind on every run, and could
   // clobber the store of an `npm start` serving a demo from the same dir.
   // Only a scaffold's stores honor I2P_DATA_DIR: a foreign project (verify)

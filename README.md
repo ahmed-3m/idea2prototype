@@ -82,7 +82,7 @@ The alternative is letting the agent write the scaffold.
 - JSON stores are single-writer in-memory lists; two servers on the same directory clobber each other. A file that fails to parse is quarantined as `data/<name>.json.corrupt-<timestamp>` and is not silently wiped. Use `add sqlite-store` (Node >= 22.13 / 23.4+ / 24+) for transactional SQLite persistence on a single host.
 - `auth-local` revokes logged-out sessions in `data/revoked-sessions.json` and invalidates prior sessions (and reset tokens) on password change, but password resets only log a redacted notice until you pass a delivery function to `setResetNotifier()`.
 - Servers listen on 127.0.0.1. LAN demo: `HOST=0.0.0.0 npm start` listens on every interface and prints the network URLs — anyone on the network can reach the app, so stop it when the demo is over.
-- `check` runs the tests and the boot probe against a throwaway store directory (`I2P_DATA_DIR`), so it never writes the live `data/` a running `npm start` serves.
+- `check` runs the tests and the boot probe against a throwaway store directory (`I2P_DATA_DIR`), so it never writes the live `data/` or `uploads/` a running `npm start` serves.
 - Templates do not compose with each other. Features compose inside one template. `add worker-jobs` is how a web or api app gets the persistent queue.
 - `npm run check` inside a scaffold calls the engine version that created it, as `npx -y @ahmed-3m/idea2prototype@<version> check`, so it also runs on a teammate's machine and in CI. Scaffolding with `new --pin path` pins the local engine file instead, for offline use. A newer engine, run by hand, prints a drift note.
 
@@ -108,7 +108,7 @@ One prompt to hand your agent:
 Add a recipes resource with `npx @ahmed-3m/idea2prototype add api-crud --resource recipes`, then run `npm run check`. Keep the verdict green.
 ```
 
-**Make any agent use it:** copy [`agents/AGENTS.md`](https://github.com/ahmed-3m/idea2prototype/blob/main/agents/AGENTS.md) (or `agents/CLAUDE.md`) into your project — it teaches the agent the commands and the check-first workflow.
+**Make any agent use it:** copy [`snippets/AGENTS.md`](https://github.com/ahmed-3m/idea2prototype/blob/main/snippets/AGENTS.md) (or `snippets/CLAUDE.md`) into your project — it teaches the agent the commands and the check-first workflow.
 
 ## Benchmarks
 

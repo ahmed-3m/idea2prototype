@@ -254,3 +254,59 @@ test('the Claude marketplace entry version matches package.json', async () => {
   const entry = marketplace.plugins.find((p) => p.name === 'idea2prototype');
   assert.equal(entry.version, packageJson.version);
 });
+
+// Claude Code registers every .md under a plugin's agents/ as a subagent with
+// all tools. The copy-paste snippets lived there and shipped as two bogus
+// agents, so they moved to snippets/. A real agent would carry frontmatter.
+test('agents/ holds only real agent definitions', async () => {
+  const files = await readdir(join(ROOT, 'agents'), { recursive: true }).catch((err) => {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  });
+  for (const file of files.filter((f) => f.endsWith('.md'))) {
+    assert.match(await readFile(join(ROOT, 'agents', file), 'utf8'), /^---\r?\n/, `agents/${file} has no frontmatter — copy-paste snippets belong in snippets/`);
+  }
+});
+
+test('snippets, SKILL.md, README and the guide name every feature and reserved resource', async () => {
+  const featureBlock = /^const FEATURES = \{([\s\S]*?)^\};/m.exec(engineSource)?.[1] ?? '';
+  const features = [...featureBlock.matchAll(/^  (?:'([\w-]+)'|(\w+)): \{/gm)].map((m) => m[1] ?? m[2]);
+  assert.ok(features.length >= 10, `expected >=10 features, found: ${features.join(', ')}`);
+  for (const doc of ['snippets/AGENTS.md', 'snippets/CLAUDE.md', 'skills/idea2prototype/SKILL.md', 'docs/how-to-use.md']) {
+    const text = await readFile(join(ROOT, doc), 'utf8');
+    for (const feature of features) assert.match(text, new RegExp(`\\badd ${feature}\\b`), `${doc} does not document add ${feature}`);
+  }
+  const readme = await readFile(join(ROOT, 'README.md'), 'utf8');
+  for (const feature of features) assert.ok(readme.includes(`| \`${feature}\` |`), `README feature table lacks ${feature}`);
+
+  const reservedBlock = /^const RESERVED_RESOURCES = new Map\(\[([\s\S]*?)^\]\);/m.exec(engineSource)?.[1] ?? '';
+  const reserved = [...reservedBlock.matchAll(/^  \['([\w-]+)'/gm)].map((m) => m[1]);
+  const guide = await readFile(join(ROOT, 'docs/how-to-use.md'), 'utf8');
+  const listed = /Full reserved-resource list \(engine script\): `([^`]+)`/.exec(guide)?.[1].split(', ');
+  assert.deepEqual([...(listed ?? [])].sort(), reserved.sort(), 'docs/how-to-use.md reserved-resource list drifted');
+});
+
+test('plugin manifests make no token claim (tokens were never measured)', async () => {
+  for (const file of ['plugin.json', '.claude-plugin/plugin.json', '.claude-plugin/marketplace.json', '.cursor-plugin/plugin.json', '.zcode-plugin/plugin.json', 'package.json']) {
+    assert.doesNotMatch(await readFile(join(ROOT, file), 'utf8'), /token/i, `${file} makes a token claim`);
+  }
+});
+
+test('the plugin icon is a square PNG the directory accepts', async () => {
+  const { icon } = await readJson(join(ROOT, '.claude-plugin/plugin.json'));
+  const png = await readFile(join(ROOT, icon));
+  assert.equal(png.subarray(1, 4).toString('latin1'), 'PNG');
+  const [width, height] = [png.readUInt32BE(16), png.readUInt32BE(20)];
+  assert.equal(width, height);
+  assert.ok(width >= 512 && width <= 2048, `icon is ${width}px`);
+  assert.ok(png.length < 2 * 1024 * 1024);
+});
+
+test('publish.yml publishes nothing until its test job passes', async () => {
+  const yml = (await readFile(join(ROOT, '.github/workflows/publish.yml'), 'utf8')).replaceAll('\r\n', '\n');
+  const jobs = yml.slice(yml.indexOf('\njobs:\n')).split(/\n(?=  [\w-]+:\n)/).slice(1);
+  const publishing = jobs.filter((job) => /npm publish/.test(job));
+  assert.equal(publishing.length, 2);
+  for (const job of publishing) assert.match(job, /^    needs: test$/m, `${job.split(':')[0].trim()} can publish untested code`);
+  assert.match(jobs.find((job) => job.startsWith('  test:')) ?? '', /node --test tests\/engine\.test\.mjs tests\/consistency\.test\.mjs/);
+});

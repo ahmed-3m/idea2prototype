@@ -1,14 +1,17 @@
 // Idea2Prototype feature: upload — multipart/form-data file uploads with a
 // zero-dependency parser. Files land in uploads/, served back by id.
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, extname, join, sep } from 'node:path';
+import { basename, extname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 // uploads/ sits in the project folder (this file lives in routes/), not in the
 // shell's working directory — `node my-app/server.mjs` from the parent folder
-// must store and serve the same files.
-const UPLOAD_DIR = join(fileURLToPath(new URL('..', import.meta.url)), 'uploads');
+// must store and serve the same files. With I2P_DATA_DIR set they live under
+// it instead — `check` points it at a throwaway directory, so a check never
+// writes the live uploads/.
+const PROJECT_DIR = fileURLToPath(new URL('..', import.meta.url));
+const UPLOAD_DIR = join(process.env.I2P_DATA_DIR ? resolve(process.env.I2P_DATA_DIR) : PROJECT_DIR, 'uploads');
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
 // Uploads are served from the app's own origin, so anything a browser would

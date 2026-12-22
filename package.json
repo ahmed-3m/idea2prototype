@@ -23,7 +23,7 @@
   },
   "files": [
     "bin/",
-    "agents/",
+    "snippets/",
     "commands/",
     "docs/",
     "skills/idea2prototype/SKILL.md",
