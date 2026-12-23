@@ -1,7 +1,7 @@
 {
   "name": "idea2prototype",
   "displayName": "Idea2Prototype",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Turn ideas into tested prototypes — ready-made scaffolds + one-command verification for any coding agent. Zero dependencies.",
   "author": {
     "name": "Ahmed Mohammed"

@@ -8,7 +8,7 @@
     {
       "name": "idea2prototype",
       "source": "./",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "displayName": "Idea2Prototype",
       "category": "developer-tools",
       "description": "Turn ideas into tested prototypes with ready-made scaffolds and one-command verification."
