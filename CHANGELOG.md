@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.1
 
 - Fix: installing the plugin in Claude Code no longer registers two bogus agents, `idea2prototype:AGENTS` and `idea2prototype:CLAUDE`. The copy-paste snippets moved from `agents/`, which Claude Code scans, to `snippets/`; both now list `sqlite-store` and `deploy`, and `CLAUDE.md` lists `--ui`.
 - Fix: the skill description leads with when to use it and names what it is not for. With many other skills installed, agents hand-wrote small apps instead of loading the skill.
