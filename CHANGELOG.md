@@ -5,7 +5,7 @@
 - Fix: installing the plugin in Claude Code no longer registers two bogus agents, `idea2prototype:AGENTS` and `idea2prototype:CLAUDE`. The copy-paste snippets moved from `agents/`, which Claude Code scans, to `snippets/`; both now list `sqlite-store` and `deploy`, and `CLAUDE.md` lists `--ui`.
 - Fix: the skill description leads with when to use it and names what it is not for. With many other skills installed, agents hand-wrote small apps instead of loading the skill.
 - Fix: `check` no longer touches the live `uploads/`. `add upload` stores files under `I2P_DATA_DIR/uploads/` when that is set, as `check` does; unset, `uploads/` as before. Generated code, so existing scaffolds keep the old behavior.
-- Fix: `docs/how-to-use.md` said a copied login cookie works after logout (the server revokes it), and left out two features and four reserved resource names. The plugin manifests no longer claim token savings, which were never measured. Consistency tests pin all of these.
+- Fix: `docs/how-to-use.md` said a copied login cookie works after logout (the server revokes it), and left out two features and four reserved resource names. The plugin manifests no longer claim token savings, which were never measured. Consistency tests pin the feature names, the reserved names, and the absence of token claims.
 - `publish.yml` runs the engine and consistency suites on the released ref before either registry gets the package. The plugin has an icon and the marketplace a description.
 
 ## 1.4.0

@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rm } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { start } from '../server.mjs';
 
 // The same folder routes/uploads.mjs picks: under I2P_DATA_DIR when `check`
 // sets it, else the project's own uploads/.
-const UPLOAD_DIR = join(process.env.I2P_DATA_DIR || fileURLToPath(new URL('..', import.meta.url)), 'uploads');
+const UPLOAD_DIR = join(process.env.I2P_DATA_DIR ? resolve(process.env.I2P_DATA_DIR) : fileURLToPath(new URL('..', import.meta.url)), 'uploads');
 
 // A bare `npm test` uploads real files into the project's uploads/. Remove what
 // this file created — or every run leaves three more files behind.
