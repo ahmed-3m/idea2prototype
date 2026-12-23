@@ -1,6 +1,6 @@
-# AGENTS.md — use idea2prototype in this project
+# CLAUDE.md — use idea2prototype in this project
 
-Copy this file into any project where your coding agent should build with idea2prototype. Works with any agent that reads AGENTS.md conventions.
+Copy this file into any project where your coding agent should build with idea2prototype. Works with any agent that reads AGENTS.md/CLAUDE.md conventions.
 
 You have `idea2prototype` (`i2p`) available — a zero-dependency prototype tool. Use it instead of hand-writing scaffolding. If the npm package isn't installed or available, run the engine directly instead of `npx @ahmed-3m/idea2prototype`: `node <path-to-idea2prototype-repo>/skills/idea2prototype/scripts/idea2prototype.mjs <command>`.
 
@@ -17,6 +17,8 @@ If starting from a fuzzy or unformed idea, load the `brainstorm2idea` skill and 
 - `npx @ahmed-3m/idea2prototype add sse` — Server-Sent Events stream (`GET /api/events`) + heartbeats
 - `npx @ahmed-3m/idea2prototype add worker-jobs` — persistent background job queue (`data/jobs.json`, 3 attempts) with demo routes
 - `npx @ahmed-3m/idea2prototype add validation` — request body validation (validate + validated wrapper) + tests
+- `npx @ahmed-3m/idea2prototype add sqlite-store` — `node:sqlite` storage (Node >= 22.13 / 23.4+ / 24+): `openDb()`, `collection(name)`, `transaction(fn)` + tests
+- `npx @ahmed-3m/idea2prototype add deploy` — `Dockerfile`, `.dockerignore`, `.env.example` and an `env.mjs` loader + tests
 - `npm run check` (inside a project) — syntax + tests + boot, four-line verdict
 - `npx @ahmed-3m/idea2prototype map` — paths + LOC + exports; read this before opening files
 

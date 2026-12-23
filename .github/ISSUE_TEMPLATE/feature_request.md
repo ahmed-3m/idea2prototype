@@ -10,7 +10,7 @@ assignees: ''
 
 A new template (`new --template <name>`), a feature module (`add <name>`), or an engine change.
 
-**Why is it token-lean?**
+**How does it keep the agent's work small?**
 
 Idea2Prototype only ships things a deterministic scaffold can own better than the model. Explain what an agent currently spends tokens/time on that this would make deterministic.
 
